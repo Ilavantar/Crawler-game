@@ -1,0 +1,762 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no">
+<title>Forest Crawler</title>
+<style>
+  html, body {
+    margin: 0; padding: 0; height: 100%; overflow: hidden;
+    background: #0d1a12; font-family: "Trebuchet MS", Verdana, sans-serif;
+    user-select: none; -webkit-user-select: none; touch-action: none;
+  }
+  canvas { display: block; width: 100vw; height: 100vh; }
+  #hud {
+    position: fixed; top: 14px; left: 16px; color: #f3f0d8;
+    text-shadow: 0 2px 4px rgba(0,0,0,.7); pointer-events: none;
+  }
+  #hud .title { font-size: 22px; font-weight: bold; letter-spacing: 2px; }
+  #hud .dist { font-size: 15px; opacity: .9; margin-top: 4px; }
+  #forward {
+    position: fixed; left: 50%; bottom: 28px; transform: translateX(-50%);
+    width: 96px; height: 96px; border-radius: 50%;
+    border: 3px solid rgba(255,255,230,.85);
+    background: radial-gradient(circle at 50% 35%, rgba(120,170,90,.85), rgba(40,70,35,.9));
+    box-shadow: 0 6px 18px rgba(0,0,0,.5), inset 0 2px 6px rgba(255,255,255,.3);
+    color: #fffbe6; font-size: 14px; font-weight: bold; cursor: pointer;
+    display: flex; flex-direction: column; align-items: center; justify-content: center;
+    outline: none; -webkit-tap-highlight-color: transparent;
+  }
+  #forward svg { width: 40px; height: 40px; margin-bottom: 2px; }
+  #forward.active { transform: translateX(-50%) scale(.94); background: radial-gradient(circle at 50% 35%, rgba(160,210,110,.95), rgba(60,100,45,.95)); }
+  #hint {
+    position: fixed; bottom: 136px; left: 50%; transform: translateX(-50%);
+    color: #f3f0d8; font-size: 14px; text-shadow: 0 2px 4px rgba(0,0,0,.8);
+    pointer-events: none; transition: opacity 1s; white-space: nowrap;
+  }
+</style>
+</head>
+<body>
+<canvas id="game"></canvas>
+<div id="hud">
+  <div class="title">FOREST CRAWLER</div>
+  <div class="dist">Distance: <span id="dist">0</span> m</div>
+</div>
+<div id="hint">Hold the Forward button (or W / ↑) to walk</div>
+<button id="forward" aria-label="Move forward">
+  <svg viewBox="0 0 24 24"><path d="M12 3 L21 14 H15 V21 H9 V14 H3 Z" fill="currentColor"/></svg>
+  FORWARD
+</button>
+
+<script>
+(() => {
+'use strict';
+
+// ---------------------------------------------------------------------------
+// Utilities
+// ---------------------------------------------------------------------------
+function mulberry32(seed) {
+  return function () {
+    seed |= 0; seed = seed + 0x6D2B79F5 | 0;
+    let t = Math.imul(seed ^ seed >>> 15, 1 | seed);
+    t = t + Math.imul(t ^ t >>> 7, 61 | t) ^ t;
+    return ((t ^ t >>> 14) >>> 0) / 4294967296;
+  };
+}
+const rand = mulberry32(20261217);
+const rr = (a, b) => a + rand() * (b - a);
+const clamp = (v, a, b) => v < a ? a : v > b ? b : v;
+const lerp = (a, b, t) => a + (b - a) * t;
+
+function hsl(h, s, l, a = 1) { return `hsla(${h},${s}%,${l}%,${a})`; }
+function mixRGB(c1, c2, t) {
+  return `rgb(${Math.round(lerp(c1[0], c2[0], t))},${Math.round(lerp(c1[1], c2[1], t))},${Math.round(lerp(c1[2], c2[2], t))})`;
+}
+
+function makeCanvas(w, h) {
+  const c = document.createElement('canvas');
+  c.width = w; c.height = h;
+  return c;
+}
+
+// ---------------------------------------------------------------------------
+// Scene constants
+// ---------------------------------------------------------------------------
+const FOG_RGB = [168, 196, 178];       // haze colour near the horizon
+const FAR = 150;                       // how far ahead objects exist (m)
+const NEAR = 0.6;                      // objects closer than this are removed
+const FOG_START = 8;
+const CAM_HEIGHT = 1.6;                // eye height (m)
+const PATH_HALF = 1.4;                 // half width of the dirt path (m)
+const WALK_SPEED = 7;                  // m/s at full pace
+const SPREAD = 85;                     // lateral spawn range (m)
+
+// The path winds gently; the camera follows it.
+function pathX(z) {
+  return Math.sin(z * 0.018) * 9 + Math.sin(z * 0.047 + 1.3) * 3.5;
+}
+
+// ---------------------------------------------------------------------------
+// Procedural sprite painters. Each paints into a canvas of size w x h,
+// anchored bottom-centre.
+// ---------------------------------------------------------------------------
+function jaggedTriangle(c, cx, top, halfW, bottom, teeth, r) {
+  c.beginPath();
+  c.moveTo(cx, top);
+  c.lineTo(cx + halfW, bottom);
+  for (let i = 1; i <= teeth; i++) {
+    const t = i / teeth;
+    const x = cx + halfW - t * halfW * 2;
+    const y = bottom - (i % 2 ? (bottom - top) * rr(0.08, 0.16) : 0);
+    c.lineTo(x, y);
+  }
+  c.closePath();
+}
+
+function paintPine(c, w, h) {
+  const hue = rr(115, 145), sat = rr(30, 45), light = rr(16, 24);
+  // trunk
+  c.fillStyle = '#4a2f1c';
+  c.fillRect(w / 2 - w * 0.045, h * 0.62, w * 0.09, h * 0.38);
+  c.fillStyle = 'rgba(0,0,0,.25)';
+  c.fillRect(w / 2 + w * 0.01, h * 0.62, w * 0.035, h * 0.38);
+  const layers = 6 + Math.floor(rand() * 3);
+  for (let i = 0; i < layers; i++) {
+    const t = i / (layers - 1);
+    const top = h * 0.02 + t * h * 0.56;
+    const halfW = w * (0.14 + 0.36 * t);
+    const bottom = top + h * (0.16 + 0.08 * t);
+    jaggedTriangle(c, w / 2, top, halfW, bottom, 8 + i * 2, rand);
+    c.fillStyle = hsl(hue, sat, light - t * 4);
+    c.fill();
+    // lit left side
+    c.save();
+    c.clip();
+    c.beginPath();
+    c.moveTo(w / 2, top);
+    c.lineTo(w / 2 - halfW * 1.1, bottom);
+    c.lineTo(w / 2 - halfW * 0.1, bottom);
+    c.closePath();
+    c.fillStyle = hsl(hue - 8, sat + 8, light + 10, 0.55);
+    c.fill();
+    c.restore();
+  }
+  // snow-free needle specks
+  for (let i = 0; i < 60; i++) {
+    c.fillStyle = hsl(hue - 10, sat + 10, light + rr(6, 18), 0.6);
+    const y = rr(h * 0.08, h * 0.7);
+    const spread = (y / h) * w * 0.4;
+    c.fillRect(w / 2 + rr(-spread, spread * 0.3), y, 2, 2);
+  }
+}
+
+function blobCanopy(c, cx, cy, rx, ry, n, base, rmin, rmax) {
+  const [hh, ss, ll] = base;
+  // shadow layer, mid layer, highlight layer
+  const passes = [[0, ll - 7, 1], [-0.12, ll, 0.85], [-0.28, ll + 9, 0.5]];
+  for (const [off, l, sz] of passes) {
+    for (let i = 0; i < n; i++) {
+      const a = rand() * Math.PI * 2, d = Math.sqrt(rand());
+      const x = cx + Math.cos(a) * d * rx + off * rx * 0.6;
+      const y = cy + Math.sin(a) * d * ry + off * ry;
+      const r = rr(rmin, rmax) * sz;
+      c.fillStyle = hsl(hh + rr(-6, 6), ss, l + rr(-3, 3));
+      c.beginPath(); c.arc(x, y, r, 0, Math.PI * 2); c.fill();
+    }
+  }
+}
+
+function paintOak(c, w, h) {
+  const trunkTop = h * 0.42;
+  c.fillStyle = '#5a3d26';
+  c.beginPath();
+  c.moveTo(w * 0.42, h); c.lineTo(w * 0.46, trunkTop); c.lineTo(w * 0.54, trunkTop); c.lineTo(w * 0.58, h);
+  c.closePath(); c.fill();
+  // roots
+  c.beginPath(); c.moveTo(w * 0.36, h); c.quadraticCurveTo(w * 0.43, h * 0.93, w * 0.45, h * 0.86); c.lineTo(w * 0.47, h); c.fill();
+  c.beginPath(); c.moveTo(w * 0.64, h); c.quadraticCurveTo(w * 0.57, h * 0.93, w * 0.55, h * 0.86); c.lineTo(w * 0.53, h); c.fill();
+  // branches
+  c.strokeStyle = '#5a3d26'; c.lineCap = 'round';
+  for (let i = 0; i < 5; i++) {
+    c.lineWidth = w * rr(0.02, 0.035);
+    c.beginPath();
+    c.moveTo(w / 2, h * rr(0.45, 0.6));
+    c.lineTo(w / 2 + rr(-0.3, 0.3) * w, h * rr(0.25, 0.4));
+    c.stroke();
+  }
+  // bark shading
+  c.fillStyle = 'rgba(0,0,0,.25)';
+  c.fillRect(w * 0.51, trunkTop, w * 0.05, h - trunkTop);
+  blobCanopy(c, w / 2, h * 0.3, w * 0.36, h * 0.2, 26, [rr(85, 110), rr(35, 50), rr(24, 32)], w * 0.09, w * 0.16);
+}
+
+function paintBirch(c, w, h) {
+  const tw = w * 0.07;
+  c.fillStyle = '#e9e6dc';
+  c.fillRect(w / 2 - tw / 2, h * 0.2, tw, h * 0.8);
+  c.fillStyle = 'rgba(0,0,0,.15)';
+  c.fillRect(w / 2 + tw * 0.15, h * 0.2, tw * 0.35, h * 0.8);
+  c.fillStyle = '#2a2a2a';
+  for (let y = h * 0.25; y < h; y += rr(h * 0.02, h * 0.06)) {
+    const len = tw * rr(0.3, 0.8);
+    c.fillRect(w / 2 - tw / 2 + rr(0, tw - len), y, len, h * rr(0.004, 0.01));
+  }
+  c.strokeStyle = '#cfc9bb'; c.lineWidth = w * 0.015; c.lineCap = 'round';
+  for (let i = 0; i < 4; i++) {
+    c.beginPath(); c.moveTo(w / 2, h * rr(0.25, 0.45));
+    c.lineTo(w / 2 + rr(-0.28, 0.28) * w, h * rr(0.1, 0.25)); c.stroke();
+  }
+  blobCanopy(c, w / 2, h * 0.22, w * 0.3, h * 0.17, 22, [rr(70, 90), rr(45, 60), rr(34, 42)], w * 0.07, w * 0.12);
+}
+
+function paintDeadTree(c, w, h) {
+  c.strokeStyle = '#5b5048'; c.lineCap = 'round';
+  function branch(x, y, len, ang, width, depth) {
+    const x2 = x + Math.cos(ang) * len, y2 = y + Math.sin(ang) * len;
+    c.lineWidth = width;
+    c.beginPath(); c.moveTo(x, y); c.lineTo(x2, y2); c.stroke();
+    if (depth > 0) {
+      const n = depth > 3 ? 2 : 2 + (rand() < 0.4 ? 1 : 0);
+      for (let i = 0; i < n; i++) {
+        branch(x2, y2, len * rr(0.6, 0.78), ang + rr(-0.6, 0.6), width * 0.65, depth - 1);
+      }
+    }
+  }
+  branch(w / 2, h, h * 0.36, -Math.PI / 2 + rr(-0.08, 0.08), w * 0.08, 5);
+}
+
+function rockPolygon(c, w, h, pts) {
+  c.beginPath();
+  pts.forEach(([x, y], i) => i ? c.lineTo(x, y) : c.moveTo(x, y));
+  c.closePath();
+}
+
+function paintRock(c, w, h, mossy) {
+  const n = 11, pts = [];
+  for (let i = 0; i < n; i++) {
+    const a = Math.PI + (i / (n - 1)) * Math.PI; // upper half, left to right
+    const rx = w * 0.47 * rr(0.85, 1), ry = h * 0.92 * rr(0.75, 1);
+    pts.push([w / 2 + Math.cos(a) * rx, h + Math.sin(a) * ry]);
+  }
+  const g = c.createLinearGradient(0, 0, w, h);
+  const base = rr(38, 52);
+  g.addColorStop(0, hsl(30, 6, base + 14));
+  g.addColorStop(1, hsl(30, 6, base - 12));
+  rockPolygon(c, w, h, pts); c.fillStyle = g; c.fill();
+  // facets
+  c.save(); rockPolygon(c, w, h, pts); c.clip();
+  for (let i = 0; i < 4; i++) {
+    c.fillStyle = `rgba(${i % 2 ? '255,255,255' : '0,0,0'},${rr(0.06, 0.14)})`;
+    c.beginPath();
+    c.moveTo(rr(0, w), rr(0, h)); c.lineTo(rr(0, w), rr(0, h)); c.lineTo(rr(0, w), h);
+    c.fill();
+  }
+  c.strokeStyle = 'rgba(30,25,20,.45)'; c.lineWidth = Math.max(1, w * 0.008);
+  for (let i = 0; i < 3; i++) {
+    c.beginPath(); let x = rr(w * 0.2, w * 0.8), y = rr(h * 0.2, h * 0.5); c.moveTo(x, y);
+    for (let k = 0; k < 4; k++) { x += rr(-w * 0.08, w * 0.08); y += rr(h * 0.04, h * 0.12); c.lineTo(x, y); }
+    c.stroke();
+  }
+  if (mossy) {
+    for (let i = 0; i < 70; i++) {
+      const x = rr(w * 0.08, w * 0.92);
+      const y = rr(0, h * 0.45);
+      c.fillStyle = hsl(rr(80, 110), 45, rr(25, 38), 0.85);
+      c.beginPath(); c.arc(x, y, rr(w * 0.02, w * 0.06), 0, Math.PI * 2); c.fill();
+    }
+  }
+  c.restore();
+  // ground shadow under rock
+  c.fillStyle = 'rgba(0,0,0,.25)';
+  c.fillRect(w * 0.05, h - h * 0.06, w * 0.9, h * 0.06);
+}
+
+function paintLog(c, w, h) {
+  const r = h * 0.38, cy = h - r - h * 0.02;
+  const g = c.createLinearGradient(0, cy - r, 0, cy + r);
+  g.addColorStop(0, '#7a5434'); g.addColorStop(0.5, '#5b3c22'); g.addColorStop(1, '#2f1e10');
+  c.fillStyle = g;
+  c.fillRect(w * 0.06, cy - r, w * 0.8, r * 2);
+  c.beginPath(); c.ellipse(w * 0.06, cy, r * 0.35, r, 0, 0, Math.PI * 2); c.fill();
+  // bark grooves
+  c.strokeStyle = 'rgba(25,15,5,.5)'; c.lineWidth = 2;
+  for (let i = 0; i < 9; i++) {
+    const y = cy - r + rr(0.1, 1.9) * r;
+    c.beginPath(); c.moveTo(w * rr(0.05, 0.3), y); c.lineTo(w * rr(0.5, 0.85), y + rr(-3, 3)); c.stroke();
+  }
+  // moss on top
+  for (let i = 0; i < 40; i++) {
+    c.fillStyle = hsl(rr(80, 110), 45, rr(25, 38), 0.9);
+    c.beginPath(); c.arc(rr(w * 0.08, w * 0.82), cy - r + rr(-2, r * 0.25), rr(2, h * 0.07), 0, Math.PI * 2); c.fill();
+  }
+  // cut end with rings
+  const ex = w * 0.86;
+  c.fillStyle = '#c9a06a';
+  c.beginPath(); c.ellipse(ex, cy, r * 0.38, r, 0, 0, Math.PI * 2); c.fill();
+  c.strokeStyle = '#8a6438'; c.lineWidth = 1.5;
+  for (let k = 1; k < 5; k++) {
+    c.beginPath(); c.ellipse(ex, cy, r * 0.38 * k / 5, r * k / 5, 0, 0, Math.PI * 2); c.stroke();
+  }
+  c.strokeStyle = '#4a2f1c'; c.lineWidth = 3;
+  c.beginPath(); c.ellipse(ex, cy, r * 0.38, r, 0, 0, Math.PI * 2); c.stroke();
+}
+
+function paintStump(c, w, h) {
+  const topY = h * 0.3, rx = w * 0.34, ry = h * 0.1;
+  c.fillStyle = '#5b3c22';
+  c.beginPath();
+  c.moveTo(w / 2 - rx, topY); c.lineTo(w / 2 - rx * 1.05, h * 0.9);
+  c.quadraticCurveTo(w * 0.05, h, w * 0.02, h);
+  c.lineTo(w * 0.98, h);
+  c.quadraticCurveTo(w * 0.95, h, w / 2 + rx * 1.05, h * 0.9);
+  c.lineTo(w / 2 + rx, topY); c.closePath(); c.fill();
+  c.fillStyle = 'rgba(0,0,0,.28)';
+  c.fillRect(w / 2 + rx * 0.3, topY, rx * 0.7, h * 0.65);
+  c.strokeStyle = 'rgba(25,15,5,.5)'; c.lineWidth = 2;
+  for (let i = 0; i < 6; i++) {
+    const x = w / 2 + rr(-rx, rx);
+    c.beginPath(); c.moveTo(x, topY + 4); c.lineTo(x + rr(-3, 3), h * 0.9); c.stroke();
+  }
+  c.fillStyle = '#c9a06a';
+  c.beginPath(); c.ellipse(w / 2, topY, rx, ry, 0, 0, Math.PI * 2); c.fill();
+  c.strokeStyle = '#8a6438'; c.lineWidth = 1.5;
+  for (let k = 1; k < 6; k++) { c.beginPath(); c.ellipse(w / 2, topY, rx * k / 6, ry * k / 6, 0, 0, Math.PI * 2); c.stroke(); }
+  c.strokeStyle = '#4a2f1c'; c.lineWidth = 3;
+  c.beginPath(); c.ellipse(w / 2, topY, rx, ry, 0, 0, Math.PI * 2); c.stroke();
+}
+
+function paintBush(c, w, h) {
+  blobCanopy(c, w / 2, h * 0.58, w * 0.36, h * 0.3, 22, [rr(95, 125), rr(35, 50), rr(22, 30)], w * 0.1, w * 0.17);
+  if (rand() < 0.5) {
+    const berry = rand() < 0.5 ? '#c0283a' : '#3a3fa8';
+    for (let i = 0; i < 14; i++) {
+      c.fillStyle = berry;
+      c.beginPath(); c.arc(rr(w * 0.2, w * 0.8), rr(h * 0.35, h * 0.85), w * 0.018, 0, Math.PI * 2); c.fill();
+    }
+  }
+}
+
+function paintFern(c, w, h) {
+  const fronds = 9;
+  for (let f = 0; f < fronds; f++) {
+    const ang = -Math.PI / 2 + (f / (fronds - 1) - 0.5) * 2.4;
+    const len = h * rr(0.7, 0.95);
+    const col = hsl(rr(90, 115), 50, rr(26, 38));
+    c.strokeStyle = col; c.fillStyle = col; c.lineWidth = 2;
+    const bend = (f / (fronds - 1) - 0.5) * 0.9;
+    let px = w / 2, py = h;
+    for (let s = 1; s <= 12; s++) {
+      const t = s / 12;
+      const a = ang + bend * t;
+      const x = px + Math.cos(a) * len / 12, y = py + Math.sin(a) * len / 12;
+      c.beginPath(); c.moveTo(px, py); c.lineTo(x, y); c.stroke();
+      const leaf = (1 - t) * w * 0.07 + 2;
+      for (const side of [-1, 1]) {
+        c.beginPath();
+        c.ellipse(x + Math.cos(a + side * 1.3) * leaf * 0.6, y + Math.sin(a + side * 1.3) * leaf * 0.6, leaf * 0.7, leaf * 0.25, a + side * 1.3, 0, Math.PI * 2);
+        c.fill();
+      }
+      px = x; py = y;
+    }
+  }
+}
+
+function paintMushrooms(c, w, h) {
+  const n = 2 + Math.floor(rand() * 3);
+  const red = rand() < 0.65;
+  for (let i = 0; i < n; i++) {
+    const x = w * rr(0.2, 0.8), sh = h * rr(0.35, 0.75), cw = w * rr(0.14, 0.24);
+    c.fillStyle = '#efe6d2';
+    c.fillRect(x - cw * 0.18, h - sh, cw * 0.36, sh);
+    c.fillStyle = red ? '#c62a1f' : '#9a6a3a';
+    c.beginPath(); c.ellipse(x, h - sh, cw, cw * 0.7, 0, Math.PI, 0); c.fill();
+    c.fillStyle = 'rgba(255,255,255,.25)';
+    c.beginPath(); c.ellipse(x - cw * 0.3, h - sh - cw * 0.35, cw * 0.35, cw * 0.18, -0.3, 0, Math.PI * 2); c.fill();
+    if (red) {
+      c.fillStyle = '#fff';
+      for (let d = 0; d < 5; d++) {
+        c.beginPath(); c.arc(x + rr(-cw * 0.7, cw * 0.7), h - sh - rr(cw * 0.1, cw * 0.5), cw * 0.08, 0, Math.PI * 2); c.fill();
+      }
+    }
+  }
+}
+
+function paintGrass(c, w, h, flowers) {
+  for (let i = 0; i < 26; i++) {
+    const x = w / 2 + rr(-w * 0.4, w * 0.4);
+    const bh = h * rr(0.4, 1);
+    c.strokeStyle = hsl(rr(75, 110), rr(40, 60), rr(28, 45));
+    c.lineWidth = rr(1.5, 3);
+    c.beginPath(); c.moveTo(x, h);
+    c.quadraticCurveTo(x + rr(-6, 6), h - bh * 0.6, x + rr(-14, 14), h - bh); c.stroke();
+  }
+  if (flowers) {
+    const cols = ['#f5e663', '#ffffff', '#c77ddb', '#f28fb0', '#7fb8f0'];
+    const col = cols[Math.floor(rand() * cols.length)];
+    for (let i = 0; i < 6; i++) {
+      const x = w / 2 + rr(-w * 0.35, w * 0.35), y = h * rr(0.1, 0.5);
+      c.strokeStyle = '#3d6b2a'; c.lineWidth = 1.5;
+      c.beginPath(); c.moveTo(x, h); c.lineTo(x, y); c.stroke();
+      c.fillStyle = col;
+      for (let p = 0; p < 5; p++) {
+        const a = p / 5 * Math.PI * 2;
+        c.beginPath(); c.arc(x + Math.cos(a) * 3, y + Math.sin(a) * 3, 2.6, 0, Math.PI * 2); c.fill();
+      }
+      c.fillStyle = '#e8b030';
+      c.beginPath(); c.arc(x, y, 2, 0, Math.PI * 2); c.fill();
+    }
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Sprite catalogue: pixel size of the source image, world size (metres),
+// how many random variants to bake, spawn weight and minimum distance from path.
+// ---------------------------------------------------------------------------
+const TYPES = {
+  pine:     { px: [170, 360], world: [4.2, 9.0],  variants: 6, weight: 3.0, minPath: 3.5, paint: paintPine },
+  oak:      { px: [300, 330], world: [7.5, 8.2],  variants: 5, weight: 1.6, minPath: 4.5, paint: paintOak },
+  birch:    { px: [220, 380], world: [4.2, 7.5],  variants: 4, weight: 1.0, minPath: 3.0, paint: paintBirch },
+  dead:     { px: [240, 300], world: [5.0, 6.5],  variants: 3, weight: 0.3, minPath: 3.0, paint: paintDeadTree },
+  rock:     { px: [200, 120], world: [1.6, 1.0],  variants: 5, weight: 0.8, minPath: 2.0, paint: (c, w, h) => paintRock(c, w, h, false) },
+  mossRock: { px: [240, 150], world: [2.4, 1.5],  variants: 4, weight: 0.6, minPath: 2.6, paint: (c, w, h) => paintRock(c, w, h, true) },
+  log:      { px: [340, 110], world: [4.0, 1.2],  variants: 3, weight: 0.45, minPath: 3.2, paint: paintLog },
+  stump:    { px: [150, 130], world: [1.1, 0.9],  variants: 3, weight: 0.5, minPath: 2.0, paint: paintStump },
+  bush:     { px: [200, 150], world: [2.2, 1.6],  variants: 5, weight: 1.4, minPath: 2.2, paint: paintBush },
+  fern:     { px: [170, 130], world: [1.3, 1.0],  variants: 4, weight: 1.4, minPath: 1.8, paint: paintFern },
+  mushroom: { px: [100, 80],  world: [0.5, 0.4],  variants: 4, weight: 0.6, minPath: 1.6, paint: paintMushrooms },
+  grass:    { px: [110, 70],  world: [0.9, 0.55], variants: 5, weight: 3.0, minPath: 1.5, paint: (c, w, h) => paintGrass(c, w, h, false) },
+  flowers:  { px: [110, 80],  world: [0.9, 0.6],  variants: 5, weight: 1.2, minPath: 1.5, paint: (c, w, h) => paintGrass(c, w, h, true) },
+};
+const BIG = new Set(['pine', 'oak', 'birch', 'dead', 'rock', 'mossRock', 'log', 'stump', 'bush']);
+const FOG_CSS = `rgb(${FOG_RGB.join(',')})`;
+
+for (const key in TYPES) {
+  const T = TYPES[key];
+  T.images = [];
+  for (let v = 0; v < T.variants; v++) {
+    const img = makeCanvas(T.px[0], T.px[1]);
+    T.paint(img.getContext('2d'), T.px[0], T.px[1]);
+    // fog silhouette: the same shape filled with fog colour, blended on top by distance
+    const fog = makeCanvas(T.px[0], T.px[1]);
+    const fc = fog.getContext('2d');
+    fc.drawImage(img, 0, 0);
+    fc.globalCompositeOperation = 'source-in';
+    fc.fillStyle = FOG_CSS; fc.fillRect(0, 0, T.px[0], T.px[1]);
+    T.images.push({ img, fog });
+  }
+}
+const typeKeys = Object.keys(TYPES);
+const totalWeight = typeKeys.reduce((s, k) => s + TYPES[k].weight, 0);
+function pickType() {
+  let r = rand() * totalWeight;
+  for (const k of typeKeys) { r -= TYPES[k].weight; if (r <= 0) return k; }
+  return typeKeys[0];
+}
+
+// ---------------------------------------------------------------------------
+// Canvas / layout
+// ---------------------------------------------------------------------------
+const canvas = document.getElementById('game');
+const ctx = canvas.getContext('2d');
+let W = 0, H = 0, DPR = 1, FOCAL = 1, HORIZON = 0, backdrop = null;
+
+function resize() {
+  DPR = Math.min(window.devicePixelRatio || 1, 2);
+  W = Math.floor(window.innerWidth * DPR);
+  H = Math.floor(window.innerHeight * DPR);
+  canvas.width = W; canvas.height = H;
+  FOCAL = Math.max(W, H * 1.3) * 0.75;
+  HORIZON = Math.round(H * 0.45);
+  backdrop = buildBackdrop();
+}
+
+// Sky, sun, mountains, hills and a far tree line - drawn once per resize.
+function buildBackdrop() {
+  const bw = Math.ceil(W * 1.2), bh = HORIZON + 2;
+  const b = makeCanvas(bw, bh);
+  const c = b.getContext('2d');
+  const r = mulberry32(777);
+  const R = (a, z) => a + r() * (z - a);
+
+  const sky = c.createLinearGradient(0, 0, 0, bh);
+  sky.addColorStop(0, '#5f9fd6');
+  sky.addColorStop(0.55, '#a8d0e6');
+  sky.addColorStop(1, FOG_CSS);
+  c.fillStyle = sky; c.fillRect(0, 0, bw, bh);
+
+  // sun with glow
+  const sx = bw * 0.72, sy = bh * 0.32;
+  const glow = c.createRadialGradient(sx, sy, 0, sx, sy, bh * 0.6);
+  glow.addColorStop(0, 'rgba(255,250,215,.95)');
+  glow.addColorStop(0.08, 'rgba(255,240,190,.75)');
+  glow.addColorStop(0.3, 'rgba(255,230,170,.18)');
+  glow.addColorStop(1, 'rgba(255,230,170,0)');
+  c.fillStyle = glow; c.fillRect(0, 0, bw, bh);
+
+  // clouds
+  for (let i = 0; i < 7; i++) {
+    const cx = R(0, bw), cy = R(bh * 0.08, bh * 0.4), s = R(0.6, 1.4) * bh * 0.06;
+    c.fillStyle = 'rgba(255,255,255,.55)';
+    for (let k = 0; k < 7; k++) {
+      c.beginPath(); c.ellipse(cx + R(-3, 3) * s, cy + R(-0.4, 0.4) * s, s * R(1, 2), s * R(0.6, 1), 0, 0, Math.PI * 2); c.fill();
+    }
+  }
+
+  // mountain ridge layers, far (pale/blue) to near (green)
+  function ridge(baseY, amp, rough, color, snow) {
+    const pts = [];
+    let y = baseY - R(0, amp), step = Math.max(4, bw / 120);
+    let target = baseY - R(0, amp), cnt = 0;
+    for (let x = 0; x <= bw + step; x += step) {
+      if (cnt-- <= 0) { target = baseY - R(0.1, 1) * amp; cnt = Math.floor(R(4, 14)); }
+      y += (target - y) * 0.25 + R(-rough, rough);
+      pts.push([x, y]);
+    }
+    c.beginPath(); c.moveTo(0, bh);
+    pts.forEach(([x, yy]) => c.lineTo(x, yy));
+    c.lineTo(bw, bh); c.closePath();
+    c.fillStyle = color; c.fill();
+    if (snow) {
+      c.save(); c.clip();
+      c.fillStyle = 'rgba(255,255,255,.75)';
+      c.beginPath();
+      pts.forEach(([x, yy], i) => i ? c.lineTo(x, yy) : c.moveTo(x, yy));
+      for (let i = pts.length - 1; i >= 0; i--) {
+        const [x, yy] = pts[i];
+        c.lineTo(x, Math.max(yy + bh * 0.03, baseY - amp * 0.62));
+      }
+      c.closePath(); c.fill();
+      c.restore();
+    }
+    return pts;
+  }
+  ridge(bh * 0.80, bh * 0.45, bh * 0.012, '#8da8bf', true);
+  ridge(bh * 0.88, bh * 0.30, bh * 0.010, '#7b98a8', false);
+  ridge(bh * 0.95, bh * 0.16, bh * 0.006, '#6f9488', false);
+  ridge(bh * 0.99, bh * 0.08, bh * 0.004, '#5f8a6c', false);
+
+  // haze over the mountains
+  const haze = c.createLinearGradient(0, bh * 0.5, 0, bh);
+  haze.addColorStop(0, 'rgba(168,196,178,0)');
+  haze.addColorStop(1, 'rgba(168,196,178,.55)');
+  c.fillStyle = haze; c.fillRect(0, bh * 0.5, bw, bh * 0.5);
+
+  // far tree line silhouette sitting on the horizon
+  c.fillStyle = '#6b8f7a';
+  let x = 0;
+  while (x < bw) {
+    const th = R(0.02, 0.06) * bh, tw = th * R(0.35, 0.55);
+    c.beginPath(); c.moveTo(x, bh); c.lineTo(x + tw / 2, bh - th); c.lineTo(x + tw, bh); c.fill();
+    x += tw * R(0.35, 0.8);
+  }
+  return b;
+}
+
+// ---------------------------------------------------------------------------
+// World state
+// ---------------------------------------------------------------------------
+let camZ = 0, speed = 0, bob = 0, spawnedTo = 0;
+const objects = [];
+let walking = false;
+
+function spawnSlice(z) {
+  // ~ how many objects per metre of depth
+  const count = 5 + Math.floor(rand() * 4);
+  for (let i = 0; i < count; i++) {
+    const type = pickType();
+    const T = TYPES[type];
+    let side = rand() < 0.5 ? -1 : 1;
+    // denser near the path, sparser far out
+    const off = T.minPath + Math.pow(rand(), 1.6) * SPREAD;
+    const oz = z + rand();
+    const scale = rr(0.75, 1.3);
+    objects.push({
+      type, z: oz, x: pathX(oz) + side * off,
+      v: Math.floor(rand() * T.variants),
+      w: T.world[0] * scale, h: T.world[1] * scale,
+    });
+  }
+}
+
+function ensureSpawned() {
+  while (spawnedTo < camZ + FAR) { spawnSlice(spawnedTo); spawnedTo += 1; }
+}
+
+// ---------------------------------------------------------------------------
+// Input
+// ---------------------------------------------------------------------------
+const btn = document.getElementById('forward');
+const hint = document.getElementById('hint');
+let pointerHeld = false, keyHeld = false;
+function updateWalking() {
+  walking = pointerHeld || keyHeld;
+  btn.classList.toggle('active', walking);
+  if (walking) hint.style.opacity = 0;
+}
+btn.addEventListener('pointerdown', e => { e.preventDefault(); btn.setPointerCapture(e.pointerId); pointerHeld = true; updateWalking(); });
+['pointerup', 'pointercancel', 'lostpointercapture'].forEach(ev =>
+  btn.addEventListener(ev, () => { pointerHeld = false; updateWalking(); }));
+btn.addEventListener('contextmenu', e => e.preventDefault());
+const FWD_KEYS = new Set(['ArrowUp', 'KeyW', 'Space']);
+window.addEventListener('keydown', e => { if (FWD_KEYS.has(e.code)) { e.preventDefault(); keyHeld = true; updateWalking(); } });
+window.addEventListener('keyup', e => { if (FWD_KEYS.has(e.code)) { keyHeld = false; updateWalking(); } });
+window.addEventListener('blur', () => { keyHeld = pointerHeld = false; updateWalking(); });
+
+// ---------------------------------------------------------------------------
+// Falling leaves (screen-space ambience)
+// ---------------------------------------------------------------------------
+const leaves = [];
+for (let i = 0; i < 22; i++) {
+  leaves.push({ x: Math.random(), y: Math.random(), s: rr(0.6, 1.4), p: Math.random() * 6, c: hsl(rr(25, 55), 70, rr(40, 55)) });
+}
+
+// ---------------------------------------------------------------------------
+// Rendering
+// ---------------------------------------------------------------------------
+const GRASS_A = [74, 112, 52], GRASS_B = [66, 102, 47];
+const DIRT_A = [128, 98, 64], DIRT_B = [118, 90, 58], EDGE = [88, 84, 46];
+
+function fogAt(dz) { return clamp((dz - FOG_START) / (FAR - FOG_START), 0, 1) ** 0.8; }
+
+function render(dt, t) {
+  const camX = pathX(camZ);
+  const walkAmt = speed / WALK_SPEED;
+  const bobY = Math.sin(bob) * 0.045 * walkAmt;
+  const camH = CAM_HEIGHT + bobY;
+  // slight look toward where the path goes, for a sense of turning
+  const lookAhead = (pathX(camZ + 12) - camX) / 12;
+  const shiftX = -lookAhead * FOCAL * 0.5;
+  const horizon = HORIZON;
+
+  // backdrop (distant landscape slides a little with the path's turns)
+  ctx.drawImage(backdrop, -W * 0.1 + shiftX * 0.3, 0);
+
+  ctx.save();
+  ctx.translate(shiftX, 0);
+  drawGroundShifted(camX, horizon, camH, shiftX);
+
+  // sprites, far to near
+  objects.sort((a, b) => b.z - a.z);
+  for (const o of objects) {
+    const dz = o.z - camZ;
+    if (dz < NEAR || dz > FAR) continue;
+    const scale = FOCAL / dz;
+    const sw = o.w * scale, sh = o.h * scale;
+    const sx = W / 2 + (o.x - camX) * scale - sw / 2;
+    const sy = horizon + camH * scale - sh;
+    if (sx + sw + shiftX < 0 || sx + shiftX > W || sh < 1.5) continue;
+    const T = TYPES[o.type];
+    const im = T.images[o.v];
+    // fade in at far range so objects don't pop
+    const fadeIn = clamp((FAR - dz) / 18, 0, 1);
+    // gentle fade out of things that are right in your face
+    const near = clamp((dz - NEAR) / 1.2, 0, 1);
+    const alpha = fadeIn * near;
+    if (alpha <= 0) continue;
+    if (BIG.has(o.type) && dz < 60) {
+      ctx.globalAlpha = 0.16 * alpha * (1 - dz / 60);
+      ctx.fillStyle = '#10200c';
+      ctx.beginPath();
+      ctx.ellipse(sx + sw / 2, sy + sh, sw * 0.32, Math.max(1, sw * 0.06), 0, 0, Math.PI * 2);
+      ctx.fill();
+    }
+    ctx.globalAlpha = alpha;
+    ctx.drawImage(im.img, sx, sy, sw, sh);
+    const f = fogAt(dz);
+    if (f > 0.01) {
+      ctx.globalAlpha = alpha * f;
+      ctx.drawImage(im.fog, sx, sy, sw, sh);
+    }
+  }
+  ctx.globalAlpha = 1;
+  ctx.restore();
+
+  // sun rays
+  const rays = ctx.createLinearGradient(W * 0.75, 0, W * 0.35, H);
+  rays.addColorStop(0, 'rgba(255,245,200,.18)');
+  rays.addColorStop(0.5, 'rgba(255,245,200,.04)');
+  rays.addColorStop(1, 'rgba(255,245,200,0)');
+  ctx.fillStyle = rays; ctx.fillRect(0, 0, W, H);
+
+  // falling leaves
+  for (const l of leaves) {
+    l.y += dt * (0.03 + walkAmt * 0.05) * l.s;
+    l.x += dt * (Math.sin(t * 0.8 + l.p) * 0.02 + (l.x - 0.5) * walkAmt * 0.25);
+    if (l.y > 1.05 || l.x < -0.05 || l.x > 1.05) { l.y = -0.05; l.x = Math.random(); }
+    const s = 5 * DPR * l.s;
+    ctx.save();
+    ctx.translate(l.x * W, l.y * H);
+    ctx.rotate(t * 1.5 + l.p);
+    ctx.fillStyle = l.c;
+    ctx.beginPath(); ctx.ellipse(0, 0, s, s * 0.45, 0, 0, Math.PI * 2); ctx.fill();
+    ctx.restore();
+  }
+
+  // vignette
+  const vg = ctx.createRadialGradient(W / 2, H * 0.55, H * 0.35, W / 2, H * 0.55, Math.max(W, H) * 0.8);
+  vg.addColorStop(0, 'rgba(0,0,0,0)');
+  vg.addColorStop(1, 'rgba(0,10,0,.5)');
+  ctx.fillStyle = vg; ctx.fillRect(0, 0, W, H);
+}
+
+// Ground drawn wide enough to cover the horizontal look-shift.
+function drawGroundShifted(camX, horizon, camH, shiftX) {
+  const step = Math.max(2, Math.round(DPR * 2));
+  const x0 = -shiftX - 2, wFull = W + 4;
+  for (let y = horizon; y < H; y += step) {
+    const dy = y - horizon + step * 0.5;
+    const dz = camH * FOCAL / dy;
+    const wz = camZ + dz;
+    const f = fogAt(dz);
+    const grass = (Math.floor(wz / 2.5) & 1) ? GRASS_A : GRASS_B;
+    ctx.fillStyle = mixRGB(grass, FOG_RGB, f);
+    ctx.fillRect(x0, y, wFull, step);
+    const scale = FOCAL / dz;
+    const px = W / 2 + (pathX(wz) - camX) * scale;
+    const half = PATH_HALF * scale * (1 + 0.08 * Math.sin(wz * 0.7));
+    const edge = 0.35 * scale;
+    ctx.fillStyle = mixRGB(EDGE, FOG_RGB, f);
+    ctx.fillRect(px - half - edge, y, (half + edge) * 2, step);
+    ctx.fillStyle = mixRGB((Math.floor(wz / 1.2) & 1) ? DIRT_A : DIRT_B, FOG_RGB, f);
+    ctx.fillRect(px - half, y, half * 2, step);
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Main loop
+// ---------------------------------------------------------------------------
+const distEl = document.getElementById('dist');
+let last = performance.now();
+
+function frame(now) {
+  const dt = Math.min(0.05, (now - last) / 1000);
+  last = now;
+
+  const target = walking ? WALK_SPEED : 0;
+  speed += (target - speed) * Math.min(1, dt * (walking ? 2.2 : 4));
+  if (speed < 0.01) speed = 0;
+  camZ += speed * dt;
+  bob += speed * dt * 1.9;
+
+  ensureSpawned();
+  // drop objects behind the camera
+  let keep = 0;
+  for (const o of objects) if (o.z - camZ >= NEAR - 0.1) objects[keep++] = o;
+  objects.length = keep;
+
+  render(dt, now / 1000);
+  distEl.textContent = Math.floor(camZ);
+  requestAnimationFrame(frame);
+}
+
+window.addEventListener('resize', resize);
+resize();
+ensureSpawned();
+requestAnimationFrame(frame);
+
+// expose a tiny hook for automated testing
+window.__forest = { get z() { return camZ; }, get count() { return objects.length; } };
+})();
+</script>
+</body>
+</html>
