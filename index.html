@@ -126,7 +126,6 @@ const DECEL = 16;                      // braking when stopping at a crossroads 
 const TURN_SPEED = 5.5;                // pace kept through a queued turn (m/s)
 const TURN_TIME = 0.75;                // seconds to swing the view round
 const APPROACH = 45;                   // turn buttons appear this far before a crossroads
-const BRANCH_STUB = 175;               // side roads reach past the fog
 const CELL = 10;                       // forest is generated in CELL x CELL squares
 const RADIUS = FAR + 10;               // squares exist within this radius
 
@@ -798,20 +797,26 @@ function buildGroundGradient() {
 }
 
 // ---------------------------------------------------------------------------
-// Roads and crossroads
+// Roads and crossroads: a regular grid of paths, so roads only ever meet at
+// crossroads and are never closer than one grid square to each other.
 // ---------------------------------------------------------------------------
 let now = 0;
-const roads = [];
-const extras = [];               // signposts
+let roads = [];                  // road pieces near the player (one per grid edge)
+const extras = [];               // signposts near the player
 let cells = new Map();           // "i,j" -> objects
 let objects = [];                // flat list rebuilt from cells + extras
 
-function makeRoad(ax, az, ang, len) {
-  const r = { ax, az, ang, dx: Math.sin(ang), dz: Math.cos(ang), len, born: now };
-  roads.push(r);
-  for (const [key, arr] of cells) cells.set(key, arr.filter(o => distToRoad(r, o.x, o.z) >= TYPES[o.type].minPath));
-  return r;
+const GRID = 100;                                   // metres between crossroads
+const DIRS = [[0, 1], [1, 0], [0, -1], [-1, 0]];    // heading index -> grid step (x, z)
+const REL = { left: 3, forward: 0, right: 1, back: 2 };
+
+function h32(a, b, c) {
+  let x = (Math.imul(a, 374761393) + Math.imul(b, 668265263) + Math.imul(c, 1442695041)) ^ 0x9e3779b9;
+  x = Math.imul(x ^ (x >>> 15), 2246822519);
+  x = Math.imul(x ^ (x >>> 13), 3266489917);
+  return ((x ^ (x >>> 16)) >>> 0) / 4294967296;
 }
+
 function distToRoad(r, x, z) {
   const px = x - r.ax, pz = z - r.az;
   const t = clamp(px * r.dx + pz * r.dz, 0, r.len);
@@ -822,12 +827,122 @@ function nearAnyRoad(x, z, m) {
   return false;
 }
 
-const LAYOUTS = [
-  [0.40, ['left', 'forward', 'right']],
-  [0.25, ['left', 'right']],
-  [0.175, ['left', 'forward']],
-  [0.175, ['forward', 'right']],
-];
+// A city or castle sits on the middle node of two straight grid edges.
+// The first crossroads always has the city on the left and the castle on the right.
+const FORCED = new Map([['-1,0', { kind: 'city', d: 3 }], ['1,0', { kind: 'castle', d: 1 }]]);
+const lmInfoCache = new Map();
+function lmInfo(i, j) {
+  const key = i + ',' + j;
+  if (lmInfoCache.has(key)) return lmInfoCache.get(key);
+  let r = FORCED.get(key) || null;
+  if (!r) {
+    const h = h32(i, j, 7);
+    let ok = h < 0.12;
+    for (let a = -2; ok && a <= 2; a++) for (let b = -2; ok && b <= 2; b++) {
+      if (!a && !b) continue;
+      if (FORCED.has((i + a) + ',' + (j + b)) || h32(i + a, j + b, 7) < h) ok = false;
+    }
+    if (ok) r = { kind: h32(i, j, 8) < 0.5 ? 'city' : 'castle', d: Math.floor(h32(i, j, 9) * 4) };
+  }
+  lmInfoCache.set(key, r);
+  return r;
+}
+
+// Does the path leave node (i,j) heading d? Also says which landmark it belongs to.
+function edgeInfo(i, j, d) {
+  const i2 = i + DIRS[d][0], j2 = j + DIRS[d][1];
+  for (const [ci, cj] of [[i, j], [i2, j2]]) {
+    const L = lmInfo(ci, cj);
+    if (L) return (L.d % 2) === (d % 2) ? { exists: true, lm: [ci, cj] } : { exists: false };
+  }
+  // canonical form: edge from (a,b) towards +x (ax=1) or +z (ax=0)
+  const ax = d % 2, a = d === 3 ? i - 1 : i, b = d === 2 ? j - 1 : j;
+  if (ax === 0 && a === 0 && (b === -1 || b === 0)) return { exists: true };   // the starting path
+  return { exists: h32(a, b, 20 + ax) < 0.78 };
+}
+function degree(i, j) {
+  let n = 0;
+  for (let d = 0; d < 4; d++) if (edgeInfo(i, j, d).exists) n++;
+  return n;
+}
+
+const roadCache = new Map(), lmCache = new Map(), signCache = new Map();
+
+function getLandmark(ci, cj) {
+  const key = ci + ',' + cj;
+  if (!lmCache.has(key)) {
+    const L = lmInfo(ci, cj);
+    const A = { x: (ci - DIRS[L.d][0]) * GRID, z: (cj - DIRS[L.d][1]) * GRID };
+    const lm = (L.kind === 'city' ? buildCity : buildCastle)(A, L.d * Math.PI / 2);
+    lm.key = key; lm.d = L.d; lm.center = [ci, cj];
+    lmCache.set(key, lm);
+  }
+  return lmCache.get(key);
+}
+
+function getRoad(i, j, d) {
+  // d is 0 or 1 here (canonical, towards +z or +x)
+  const key = i + ',' + j + ',' + d;
+  if (roadCache.has(key)) return roadCache.get(key);
+  const info = edgeInfo(i, j, d);
+  let si = i, sj = j, dd = d, zones = null, lm = null;
+  if (info.lm) {
+    lm = getLandmark(info.lm[0], info.lm[1]);
+    if (lm.d !== d) { si = i + DIRS[d][0]; sj = j + DIRS[d][1]; dd = lm.d; }
+    // landmark zones are measured from its first node; shift them onto this piece
+    const startsAtA = !(si === lm.center[0] && sj === lm.center[1]);
+    const off = startsAtA ? 0 : GRID;
+    zones = lm.zones.map(z => ({ from: z.from - off, to: z.to - off, style: z.style }));
+  }
+  const ang = dd * Math.PI / 2;
+  const r = { key, ax: si * GRID, az: sj * GRID, ang, dx: DIRS[dd][0], dz: DIRS[dd][1], len: GRID, born: -10, zones, lm };
+  roadCache.set(key, r);
+  return r;
+}
+
+function signsFor(i, j) {
+  const key = i + ',' + j;
+  if (signCache.has(key)) return signCache.get(key);
+  const out = [], x = i * GRID, z = j * GRID, off = PATH_HALF + EDGE_W + 0.9;
+  if (!lmInfo(i, j)) {
+    for (let d = 0; d < 4; d++) {
+      const e = edgeInfo(i, j, d);
+      if (!e.lm) continue;
+      const kind = lmInfo(e.lm[0], e.lm[1]).kind, r = DIRS[(d + 1) % 4], f = DIRS[d];
+      const o = kind === 'city' || kind === 'castle' ? off + 1.3 : off;
+      out.push({ type: kind === 'city' ? 'signCity' : 'signCastle', x: x + (f[0] + r[0]) * o, z: z + (f[1] + r[1]) * o, v: 0, w: 1.3, h: 2.2, born: -10 });
+    }
+    if (!out.length && degree(i, j) >= 3) {
+      const c = Math.floor(h32(i, j, 31) * 4), f = DIRS[c], r = DIRS[(c + 1) % 4];
+      out.push({ type: 'signpost', x: x + (f[0] + r[0]) * off, z: z + (f[1] + r[1]) * off, v: Math.floor(h32(i, j, 32) * 2), w: 1.3, h: 2.2, born: -10 });
+    }
+  }
+  signCache.set(key, out);
+  return out;
+}
+
+// Keep the roads, landmarks and signposts around (x, z) loaded.
+function refreshNetwork(x, z) {
+  const R = RADIUS + 40, RL = RADIUS + 300;
+  const n = Math.ceil(RL / GRID) + 1, ci = Math.round(x / GRID), cj = Math.round(z / GRID);
+  roads = []; extras.length = 0; landmarks.length = 0;
+  const seenL = new Set(), seenS = new Set();
+  for (let i = ci - n; i <= ci + n; i++) for (let j = cj - n; j <= cj + n; j++) {
+    const nd = Math.hypot(i * GRID - x, j * GRID - z);
+    if (nd < RL && lmInfo(i, j)) { const lm = getLandmark(i, j); landmarks.push(lm); seenL.add(lm.key); }
+    if (nd > R + GRID) continue;
+    for (const d of [0, 1]) {
+      if (!edgeInfo(i, j, d).exists) continue;
+      const r = getRoad(i, j, d);
+      if (distToRoad(r, x, z) < R) roads.push(r);
+    }
+    if (nd < R) { for (const s of signsFor(i, j)) extras.push(s); seenS.add(i + ',' + j); }
+  }
+  for (const k of lmCache.keys()) if (!seenL.has(k)) lmCache.delete(k);
+  for (const [k, r] of roadCache) if (distToRoad(r, x, z) > R + GRID * 2) roadCache.delete(k);
+  for (const k of signCache.keys()) if (!seenS.has(k)) signCache.delete(k);
+}
+
 // ---------------------------------------------------------------------------
 // Low-poly 3D buildings for the city and the castle.
 // Everything is laid out in a local frame: u runs along the road from the
@@ -1186,49 +1301,6 @@ function inAnyLandmark(x, z, m) {
   for (const lm of landmarks) if (lmContains(lm, x, z, m)) return true;
   return false;
 }
-function landmarkFits(lm) {
-  for (const o of landmarks) if (Math.hypot(o.cx - lm.cx, o.cz - lm.cz) < 190) return false;
-  for (const r of roads) {
-    for (let t = 0; t <= r.len; t += 5) if (lmContains(lm, r.ax + r.dx * t, r.az + r.dz * t, 4)) return false;
-  }
-  return true;
-}
-
-function makeJunction(x, z, ang, first) {
-  let p = rand(), opts = LAYOUTS[0][1];
-  for (const [w, o] of LAYOUTS) { p -= w; if (p <= 0) { opts = o; break; } }
-  const wants = {};
-  if (first) { opts = ['left', 'forward', 'right']; wants.left = 'city'; wants.right = 'castle'; }
-  else if (rand() < 0.35) wants[pick(opts)] = rand() < 0.5 ? 'city' : 'castle';
-  const j = { x, z, ang, branches: {} };
-  const fx = Math.sin(ang), fz = Math.cos(ang), rx = Math.cos(ang), rz = -Math.sin(ang);
-  const off = PATH_HALF + EDGE_W + 0.9;
-  for (const o of opts) {
-    const a = ang + (o === 'left' ? -Math.PI / 2 : o === 'right' ? Math.PI / 2 : 0);
-    let lm = null;
-    if (wants[o]) {
-      lm = (wants[o] === 'city' ? buildCity : buildCastle)({ x, z }, a);
-      if (!landmarkFits(lm)) lm = null;
-    }
-    if (lm) {
-      landmarks.push(lm);
-      for (const [key, arr] of cells) cells.set(key, arr.filter(ob => !lmContains(lm, ob.x, ob.z, 3)));
-      const road = makeRoad(x, z, a, lm.len);
-      road.fixed = true; road.zones = lm.zones; road.lm = lm;
-      // labelled signpost on the corner of that branch
-      const sv = o === 'left' ? -1 : o === 'right' ? 1 : 1, su = o === 'forward' ? 1 : -1;
-      extras.push({ type: lm.kind === 'city' ? 'signCity' : 'signCastle', x: x + rx * off * sv + fx * off * su, z: z + rz * off * sv + fz * off * su, v: 0, w: 1.3, h: 2.2, born: now });
-      j.branches[o] = road;
-    } else {
-      j.branches[o] = makeRoad(x, z, a, BRANCH_STUB);
-    }
-  }
-  if (!extras.some(e => Math.hypot(e.x - x, e.z - z) < 5)) {
-    extras.push({ type: 'signpost', x: x + rx * off - fx * off, z: z + rz * off - fz * off, v: Math.floor(rand() * 2), w: 1.3, h: 2.2, born: now });
-  }
-  return j;
-}
-
 // ---------------------------------------------------------------------------
 // Forest generation: deterministic per square, kept off every road
 // ---------------------------------------------------------------------------
@@ -1251,6 +1323,7 @@ let lastMaint = -1;
 function maintainWorld(camX, camZ, force) {
   if (!force && now - lastMaint < 0.25) return;
   lastMaint = now;
+  refreshNetwork(camX, camZ);
   const ci = Math.floor(camX / CELL), cj = Math.floor(camZ / CELL), n = Math.ceil(RADIUS / CELL);
   const first = cells.size === 0;
   for (let i = ci - n; i <= ci + n; i++) {
@@ -1265,75 +1338,72 @@ function maintainWorld(camX, camZ, force) {
     const [i, j] = key.split(',').map(Number);
     if (Math.hypot((i + 0.5) * CELL - camX, (j + 0.5) * CELL - camZ) > RADIUS + CELL * 2) cells.delete(key);
   }
-  // forget roads and signposts that are far behind
-  for (let k = roads.length - 1; k >= 0; k--) {
-    if (roads[k] !== state.road && distToRoad(roads[k], camX, camZ) > FAR + 60) roads.splice(k, 1);
-  }
-  for (let k = extras.length - 1; k >= 0; k--) {
-    if (Math.hypot(extras[k].x - camX, extras[k].z - camZ) > FAR + 60) extras.splice(k, 1);
-  }
-  for (let k = landmarks.length - 1; k >= 0; k--) {
-    if (state.road.lm !== landmarks[k] && Math.hypot(landmarks[k].cx - camX, landmarks[k].cz - camZ) > FAR + 220) landmarks.splice(k, 1);
-  }
   objects = [];
   for (const lm of landmarks) for (const o of lm.sprites) objects.push(o);
   for (const arr of cells.values()) for (const o of arr) objects.push(o);
   for (const o of extras) objects.push(o);
 }
 
-// After a side road is shortened, regrow forest along the part that vanished.
-function regrowAlong(road, from, to) {
-  for (let t = from; t <= to; t += CELL / 2) {
-    const x = road.ax + road.dx * t, z = road.az + road.dz * t;
-    const ci = Math.floor(x / CELL), cj = Math.floor(z / CELL);
-    for (let i = ci - 1; i <= ci + 1; i++) for (let j = cj - 1; j <= cj + 1; j++) {
-      const key = i + ',' + j;
-      if (cells.has(key)) cells.set(key, genCell(i, j, cells.get(key)));
-    }
-  }
-}
-
 // ---------------------------------------------------------------------------
 // Player state
 // ---------------------------------------------------------------------------
 const state = {
-  road: null, s: 0, junction: null,
+  road: null, s: 0, junction: null, pi: 0, pj: -1, d: 0, ang: 0,
   speed: 0, bob: 0, dist: 0, crossings: 0,
   view: 0, turnFrom: 0, turnTo: 0, turnT: 1,
-  queued: null, atJunction: false,
+  queued: null, userQueued: false, atJunction: false, insideLm: null,
 };
 
-function startWorld() {
-  state.road = makeRoad(0, -60, 0, 60 + 80);
-  state.s = 60;
-  state.view = state.road.ang;
-  state.junction = makeJunction(state.road.ax + state.road.dx * state.road.len, state.road.az + state.road.dz * state.road.len, state.road.ang, true);
+// Set the path being walked: from node (pi,pj) heading d, and work out
+// what the crossroads at its far end offers.
+function setEdge() {
+  const d = state.d, x = state.pi * GRID, z = state.pj * GRID;
+  state.road = { ax: x, az: z, ang: state.ang, dx: DIRS[d][0], dz: DIRS[d][1], len: GRID };
+  const qi = state.pi + DIRS[d][0], qj = state.pj + DIRS[d][1];
+  const j = { qi, qj, branches: {}, lmFor: {}, options: 0 };
+  for (const rel of ['left', 'forward', 'right']) {
+    const nd = (d + REL[rel]) % 4, e = edgeInfo(qi, qj, nd);
+    if (!e.exists) continue;
+    j.branches[rel] = nd; j.options++;
+    if (e.lm && !(e.lm[0] === qi && e.lm[1] === qj)) j.lmFor[rel] = getLandmark(e.lm[0], e.lm[1]);
+  }
+  if (!j.options) { j.branches.back = (d + 2) % 4; }
+  // a straight run or a simple bend needs no decision
+  j.auto = j.options === 1 ? Object.keys(j.branches)[0] : null;
+  state.junction = j;
+  state.queued = j.auto; state.userQueued = false;
+  state.atJunction = false;
 }
 
-function commit(dir) {
-  const j = state.junction, b = j.branches[dir];
-  if (!b) return false;
-  const oldLen = b.len;
-  if (!b.fixed) b.len = rr(65, 110);
+function startWorld() {
+  state.pi = 0; state.pj = -1; state.d = 0; state.ang = 0; state.view = 0;
+  state.s = 40;
+  setEdge();
+}
+
+function commit(rel) {
+  const j = state.junction, nd = j.branches[rel];
+  if (nd === undefined) return false;
+  if (j.options > 1) state.crossings++;
   state.turnFrom = state.view;
-  state.turnTo = b.ang;
-  state.turnT = state.turnFrom === state.turnTo ? 1 : 0;
-  state.road = b;
+  state.ang += [0, Math.PI / 2, Math.PI, -Math.PI / 2][REL[rel]];
+  state.turnTo = state.ang;
+  state.turnT = rel === 'forward' ? 1 : 0;
+  state.pi = j.qi; state.pj = j.qj; state.d = nd;
   state.s = 0;
-  state.queued = null;
-  state.atJunction = false;
-  state.crossings++;
-  state.junction = makeJunction(b.ax + b.dx * b.len, b.az + b.dz * b.len, b.ang);
-  if (!b.fixed) regrowAlong(b, b.len, oldLen);
+  setEdge();
   return true;
 }
 
-function choose(dir) {
+function choose(rel) {
   const j = state.junction;
-  if (!j.branches[dir]) return;
+  if (j.branches[rel] === undefined || j.auto) return;
   const d = state.road.len - state.s;
-  if (state.atJunction) commit(dir);
-  else if (d < APPROACH) state.queued = state.queued === dir ? null : dir;
+  if (state.atJunction) commit(rel);
+  else if (d < APPROACH) {
+    if (state.queued === rel) { state.queued = null; state.userQueued = false; }
+    else { state.queued = rel; state.userQueued = true; }
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -1351,7 +1421,9 @@ function setWalking() {
   if (walking) started = true;
 }
 function pressForward() {
-  if (state.atJunction && state.junction.branches.forward) commit('forward');
+  if (!state.atJunction) return;
+  if (state.junction.branches.forward !== undefined) commit('forward');
+  else if (state.junction.branches.back !== undefined) commit('back');
 }
 btnF.addEventListener('pointerdown', e => {
   e.preventDefault(); btnF.setPointerCapture(e.pointerId);
@@ -1382,21 +1454,23 @@ window.addEventListener('blur', () => { keyHeld = pointerHeld = false; setWalkin
 
 function updateUI() {
   const j = state.junction, d = state.road.len - state.s;
-  const near = d < APPROACH;
-  btnL.classList.toggle('off', !(near && j.branches.left));
-  btnR.classList.toggle('off', !(near && j.branches.right));
+  const near = d < APPROACH && !j.auto;
+  btnL.classList.toggle('off', !(near && j.branches.left !== undefined));
+  btnR.classList.toggle('off', !(near && j.branches.right !== undefined));
   btnL.classList.toggle('queued', state.queued === 'left');
   btnR.classList.toggle('queued', state.queued === 'right');
-  btnF.classList.toggle('dim', state.atJunction && !j.branches.forward);
+  btnF.classList.toggle('dim', state.atJunction && j.branches.forward === undefined && j.branches.back === undefined);
   let msg = '';
   if (!started) msg = 'Hold the Forward button (or W / ↑) to walk';
-  else if (state.atJunction) msg = j.branches.forward ? 'Crossroads! Turn left, right or go straight on' : 'The path ends here. Turn left or right';
+  else if (state.atJunction) msg = j.branches.back !== undefined ? 'Dead end. Press Forward to turn back'
+    : j.branches.forward !== undefined ? 'Crossroads! Turn left, right or go straight on' : 'The path ends here. Turn left or right';
   else if (near && state.queued) msg = state.queued === 'forward' ? 'Going straight on' : `Turning ${state.queued} at the crossroads`;
+  else if (near && j.branches.back !== undefined) msg = 'Dead end ahead';
   else if (near) msg = 'Crossroads ahead. Tap a turn button (or ← / →) to take it';
   if ((near || state.atJunction) && !state.queued) {
     const ways = [];
     for (const [dir, arrow] of [['left', '←'], ['forward', '↑'], ['right', '→']]) {
-      const lm = j.branches[dir] && j.branches[dir].lm;
+      const lm = j.lmFor[dir];
       if (lm) ways.push(dir === 'left' ? `${arrow} ${lm.name}` : `${lm.name} ${arrow}`);
     }
     if (ways.length) msg = ways.join('   ·   ') + '\n' + msg;
@@ -1714,12 +1788,12 @@ function showToast(title, sub) {
 
 function step(dt) {
   // once a turn is chosen you keep walking to the crossroads on your own
-  const go = walking || state.queued;
+  const go = walking || state.userQueued;
   const target = go ? WALK_SPEED : 0;
   state.speed += (target - state.speed) * Math.min(1, dt * (go ? 2.4 : 4));
   const d = state.road.len - state.s;
   // brake for the crossroads unless a turn is already chosen
-  const exitSpeed = state.queued ? TURN_SPEED : 0;
+  const exitSpeed = !state.queued ? 0 : state.queued === 'forward' ? WALK_SPEED : TURN_SPEED;
   const cap = Math.sqrt(exitSpeed * exitSpeed + 2 * DECEL * Math.max(0, d));
   if (state.speed > cap) state.speed = cap;
   if (state.speed < 0.01) state.speed = 0;
@@ -1727,17 +1801,25 @@ function step(dt) {
   const move = state.speed * dt;
   const before = state.s;
   state.s += move;
-  const lm = state.road.lm;
-  if (lm) {
-    const tu = lm.gateU - (lm.kind === 'city' ? 3 : 15);
-    if (before < tu && state.s >= tu) showToast(lm.kind === 'city' ? `Welcome to ${lm.name}` : lm.name, lm.kind === 'city' ? 'You pass through the city gate' : 'You cross the drawbridge');
-    if (before < lm.exitU + 3 && state.s >= lm.exitU + 3) showToast(`Leaving ${lm.name}`, 'Back into the forest');
+  // greet the player on entering or leaving a city or castle
+  {
+    const px = state.road.ax + state.road.dx * state.s, pz = state.road.az + state.road.dz * state.s;
+    let inside = null;
+    for (const lm of landmarks) {
+      const u = (px - lm.J.x) * lm.dx + (pz - lm.J.z) * lm.dz, v = (px - lm.J.x) * lm.rx + (pz - lm.J.z) * lm.rz;
+      if (Math.abs(v) < 6 && u > lm.gateU - (lm.kind === 'city' ? 3 : 15) && u < lm.exitU + (lm.kind === 'city' ? 3 : 15)) inside = lm;
+    }
+    if (inside !== state.insideLm) {
+      if (inside) showToast(inside.kind === 'city' ? `Welcome to ${inside.name}` : inside.name, inside.kind === 'city' ? 'You pass through the city gate' : 'You cross the drawbridge');
+      else if (state.insideLm) showToast(`Leaving ${state.insideLm.name}`, 'Back into the forest');
+      state.insideLm = inside;
+    }
   }
   state.dist += move;
   state.bob += move * 1.6;
   if (state.s >= state.road.len) {
     const over = state.s - state.road.len;
-    if (state.queued) { commit(state.queued); state.s = over; }
+    if (state.queued) { commit(state.queued); state.s = Math.min(over, 1); }
     else { state.s = state.road.len; state.speed = 0; state.atJunction = true; }
   }
 
@@ -1778,7 +1860,7 @@ maintainWorld(state.road.ax + state.road.dx * state.s, state.road.az + state.roa
 requestAnimationFrame(frame);
 
 // tiny hook for automated testing
-window.__forest = { state, get count() { return objects.length; } };
+window.__forest = { state, get count() { return objects.length; }, debug: { get roads() { return roads; }, landmarks, lmContains, commit, refreshNetwork } };
 })();
 </script>
 </body>
