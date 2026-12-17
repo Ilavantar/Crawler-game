@@ -4,7 +4,7 @@
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no">
 <title>Forest Crawler</title>
-<meta name="claude:search" content="A pseudo-3D forest walking game drawn on a canvas. Hold the Forward button to walk down a winding dirt path while pines, oaks, birches, rocks, logs, stumps, ferns and mushrooms grow larger as you approach. Snowy mountains, hills and fog fill the distance, in the style of a retro sprite-scaling crawler.">
+<meta name="claude:search" content="A pseudo-3D forest walking game drawn on a canvas. Hold the Forward button to walk down dirt paths, and turn left or right at crossroads marked by wooden signposts. Pines, oaks, birches, rocks, logs, stumps, ferns and mushrooms grow larger as you approach, with snowy mountains and fog in the distance, in the style of a retro sprite-scaling crawler.">
 <style>
   html, body {
     margin: 0; padding: 0; height: 100%; overflow: hidden;
@@ -18,22 +18,37 @@
   }
   #hud .title { font-size: 22px; font-weight: bold; letter-spacing: 2px; }
   #hud .dist { font-size: 15px; opacity: .9; margin-top: 4px; }
-  #forward {
+  #controls {
     position: fixed; left: 50%; bottom: 28px; transform: translateX(-50%);
-    width: 96px; height: 96px; border-radius: 50%;
-    border: 3px solid rgba(255,255,230,.85);
+    display: flex; align-items: center; gap: 22px;
+  }
+  .btn {
+    border-radius: 50%; border: 3px solid rgba(255,255,230,.85);
     background: radial-gradient(circle at 50% 35%, rgba(120,170,90,.85), rgba(40,70,35,.9));
     box-shadow: 0 6px 18px rgba(0,0,0,.5), inset 0 2px 6px rgba(255,255,255,.3);
-    color: #fffbe6; font-size: 14px; font-weight: bold; cursor: pointer;
+    color: #fffbe6; font: bold 13px "Trebuchet MS", Verdana, sans-serif; cursor: pointer;
     display: flex; flex-direction: column; align-items: center; justify-content: center;
-    outline: none; -webkit-tap-highlight-color: transparent;
+    outline: none; -webkit-tap-highlight-color: transparent; padding: 0;
+    transition: opacity .25s, transform .1s;
   }
+  .btn:focus-visible { box-shadow: 0 0 0 3px #fff6a8, 0 6px 18px rgba(0,0,0,.5); }
+  #forward { width: 96px; height: 96px; font-size: 14px; }
   #forward svg { width: 40px; height: 40px; margin-bottom: 2px; }
-  #forward.active { transform: translateX(-50%) scale(.94); background: radial-gradient(circle at 50% 35%, rgba(160,210,110,.95), rgba(60,100,45,.95)); }
+  .turn { width: 76px; height: 76px; }
+  .turn svg { width: 32px; height: 32px; margin-bottom: 1px; }
+  .btn.active, .btn.queued { transform: scale(.94); background: radial-gradient(circle at 50% 35%, rgba(170,220,110,.95), rgba(60,100,45,.95)); }
+  .btn.queued { border-color: #fff6a8; box-shadow: 0 0 18px rgba(255,240,150,.8); }
+  .btn.off { opacity: 0; pointer-events: none; }
+  .btn.dim { opacity: .4; }
   #hint {
-    position: fixed; bottom: 136px; left: 50%; transform: translateX(-50%);
-    color: #f3f0d8; font-size: 14px; text-shadow: 0 2px 4px rgba(0,0,0,.8);
-    pointer-events: none; transition: opacity 1s; white-space: nowrap;
+    position: fixed; bottom: 140px; left: 50%; transform: translateX(-50%);
+    color: #f3f0d8; font-size: 15px; text-shadow: 0 2px 4px rgba(0,0,0,.85);
+    pointer-events: none; transition: opacity .4s; white-space: nowrap; text-align: center;
+  }
+  @media (max-width: 420px) {
+    #controls { gap: 14px; }
+    #forward { width: 84px; height: 84px; }
+    .turn { width: 68px; height: 68px; }
   }
 </style>
 </head>
@@ -41,13 +56,20 @@
 <canvas id="game"></canvas>
 <div id="hud">
   <div class="title">FOREST CRAWLER</div>
-  <div class="dist">Distance: <span id="dist">0</span> m</div>
+  <div class="dist">Distance: <span id="dist">0</span> m · Crossroads: <span id="xings">0</span></div>
 </div>
 <div id="hint">Hold the Forward button (or W / ↑) to walk</div>
-<button id="forward" aria-label="Move forward">
-  <svg viewBox="0 0 24 24"><path d="M12 3 L21 14 H15 V21 H9 V14 H3 Z" fill="currentColor"/></svg>
-  FORWARD
-</button>
+<div id="controls">
+  <button id="left" class="btn turn off" aria-label="Turn left">
+    <svg viewBox="0 0 24 24"><path d="M3 12 L12 4 V9 H21 V15 H12 V20 Z" fill="currentColor"/></svg>LEFT
+  </button>
+  <button id="forward" class="btn" aria-label="Move forward">
+    <svg viewBox="0 0 24 24"><path d="M12 3 L21 14 H15 V21 H9 V14 H3 Z" fill="currentColor"/></svg>FORWARD
+  </button>
+  <button id="right" class="btn turn off" aria-label="Turn right">
+    <svg viewBox="0 0 24 24"><path d="M21 12 L12 4 V9 H3 V15 H12 V20 Z" fill="currentColor"/></svg>RIGHT
+  </button>
+</div>
 
 <script>
 (() => {
@@ -84,18 +106,20 @@ function makeCanvas(w, h) {
 // Scene constants
 // ---------------------------------------------------------------------------
 const FOG_RGB = [168, 196, 178];       // haze colour near the horizon
-const FAR = 150;                       // how far ahead objects exist (m)
-const NEAR = 0.6;                      // objects closer than this are removed
+const FAR = 150;                       // view distance (m)
+const NEAR = 0.6;                      // objects closer than this are not drawn
 const FOG_START = 8;
 const CAM_HEIGHT = 1.6;                // eye height (m)
-const PATH_HALF = 1.4;                 // half width of the dirt path (m)
-const WALK_SPEED = 7;                  // m/s at full pace
-const SPREAD = 85;                     // lateral spawn range (m)
-
-// The path winds gently; the camera follows it.
-function pathX(z) {
-  return Math.sin(z * 0.018) * 9 + Math.sin(z * 0.047 + 1.3) * 3.5;
-}
+const PATH_HALF = 1.4;                 // half width of a dirt path (m)
+const EDGE_W = 0.35;                   // grassy verge drawn around the path
+const WALK_SPEED = 13;                 // m/s at full pace
+const DECEL = 16;                      // braking when stopping at a crossroads (m/s²)
+const TURN_SPEED = 5.5;                // pace kept through a queued turn (m/s)
+const TURN_TIME = 0.75;                // seconds to swing the view round
+const APPROACH = 45;                   // turn buttons appear this far before a crossroads
+const BRANCH_STUB = 175;               // side roads reach past the fog
+const CELL = 10;                       // forest is generated in CELL x CELL squares
+const RADIUS = FAR + 10;               // squares exist within this radius
 
 // ---------------------------------------------------------------------------
 // Procedural sprite painters. Each paints into a canvas of size w x h,
@@ -409,6 +433,34 @@ function paintGrass(c, w, h, flowers) {
   }
 }
 
+
+function paintSignpost(c, w, h) {
+  const wood = '#7a5232', dark = '#4e331c';
+  c.fillStyle = wood;
+  c.fillRect(w * 0.46, h * 0.1, w * 0.08, h * 0.9);
+  c.fillStyle = 'rgba(0,0,0,.3)';
+  c.fillRect(w * 0.505, h * 0.1, w * 0.035, h * 0.9);
+  function board(y, dir, tilt) {
+    c.save();
+    c.translate(w / 2, y); c.rotate(tilt);
+    c.beginPath();
+    const L = w * 0.44, bh = h * 0.09;
+    if (dir > 0) { c.moveTo(-w * 0.06, -bh / 2); c.lineTo(L, -bh / 2); c.lineTo(L + bh * 0.6, 0); c.lineTo(L, bh / 2); c.lineTo(-w * 0.06, bh / 2); }
+    else { c.moveTo(w * 0.06, -bh / 2); c.lineTo(-L, -bh / 2); c.lineTo(-L - bh * 0.6, 0); c.lineTo(-L, bh / 2); c.lineTo(w * 0.06, bh / 2); }
+    c.closePath();
+    c.fillStyle = '#9a6d43'; c.fill();
+    c.strokeStyle = dark; c.lineWidth = 3; c.stroke();
+    c.strokeStyle = 'rgba(40,25,10,.55)'; c.lineWidth = 2;
+    for (let k = 0; k < 3; k++) { c.beginPath(); c.moveTo(dir * w * 0.02, -bh * 0.2 + k * bh * 0.2); c.lineTo(dir * L * 0.85, -bh * 0.2 + k * bh * 0.2); c.stroke(); }
+    c.restore();
+  }
+  board(h * 0.2, 1, -0.05);
+  board(h * 0.34, -1, 0.06);
+  board(h * 0.48, 1, 0.03);
+  c.fillStyle = dark;
+  c.beginPath(); c.moveTo(w * 0.44, h * 0.1); c.lineTo(w / 2, h * 0.05); c.lineTo(w * 0.56, h * 0.1); c.fill();
+}
+
 // ---------------------------------------------------------------------------
 // Sprite catalogue: pixel size of the source image, world size (metres),
 // how many random variants to bake, spawn weight and minimum distance from path.
@@ -426,9 +478,10 @@ const TYPES = {
   fern:     { px: [170, 130], world: [1.3, 1.0],  variants: 4, weight: 1.4, minPath: 1.8, paint: paintFern },
   mushroom: { px: [100, 80],  world: [0.5, 0.4],  variants: 4, weight: 0.6, minPath: 1.6, paint: paintMushrooms },
   grass:    { px: [110, 70],  world: [0.9, 0.55], variants: 5, weight: 3.0, minPath: 1.5, paint: (c, w, h) => paintGrass(c, w, h, false) },
+  signpost: { px: [200, 300], world: [1.3, 2.2],  variants: 2, weight: 0,   minPath: 0,   paint: paintSignpost },
   flowers:  { px: [110, 80],  world: [0.9, 0.6],  variants: 5, weight: 1.2, minPath: 1.5, paint: (c, w, h) => paintGrass(c, w, h, true) },
 };
-const BIG = new Set(['pine', 'oak', 'birch', 'dead', 'rock', 'mossRock', 'log', 'stump', 'bush']);
+const BIG = new Set(['signpost', 'pine', 'oak', 'birch', 'dead', 'rock', 'mossRock', 'log', 'stump', 'bush']);
 const FOG_CSS = `rgb(${FOG_RGB.join(',')})`;
 
 for (const key in TYPES) {
@@ -448,18 +501,19 @@ for (const key in TYPES) {
 }
 const typeKeys = Object.keys(TYPES);
 const totalWeight = typeKeys.reduce((s, k) => s + TYPES[k].weight, 0);
-function pickType() {
-  let r = rand() * totalWeight;
-  for (const k of typeKeys) { r -= TYPES[k].weight; if (r <= 0) return k; }
+function pickType(rng) {
+  let r = rng() * totalWeight;
+  for (const k of typeKeys) { r -= TYPES[k].weight; if (r <= 0 && TYPES[k].weight > 0) return k; }
   return typeKeys[0];
 }
+
 
 // ---------------------------------------------------------------------------
 // Canvas / layout
 // ---------------------------------------------------------------------------
 const canvas = document.getElementById('game');
 const ctx = canvas.getContext('2d');
-let W = 0, H = 0, DPR = 1, FOCAL = 1, HORIZON = 0, backdrop = null;
+let W = 0, H = 0, DPR = 1, FOCAL = 1, HORIZON = 0, backdrop = null, groundGrad = null;
 
 function resize() {
   DPR = Math.min(window.devicePixelRatio || 1, 2);
@@ -469,15 +523,18 @@ function resize() {
   FOCAL = Math.max(W, H * 1.3) * 0.75;
   HORIZON = Math.round(H * 0.45);
   backdrop = buildBackdrop();
+  groundGrad = buildGroundGradient();
 }
 
-// Sky, sun, mountains, hills and a far tree line - drawn once per resize.
+// A 360° panorama: one full turn of the view equals the canvas width,
+// so the distant landscape slides correctly as you turn.
 function buildBackdrop() {
-  const bw = Math.ceil(W * 1.2), bh = HORIZON + 2;
+  const bw = Math.ceil(Math.PI * 2 * FOCAL), bh = HORIZON + 2;
   const b = makeCanvas(bw, bh);
   const c = b.getContext('2d');
   const r = mulberry32(777);
   const R = (a, z) => a + r() * (z - a);
+  const wrap = (fn) => { for (const off of [-bw, 0, bw]) fn(off); };
 
   const sky = c.createLinearGradient(0, 0, 0, bh);
   sky.addColorStop(0, '#5f9fd6');
@@ -485,123 +542,306 @@ function buildBackdrop() {
   sky.addColorStop(1, FOG_CSS);
   c.fillStyle = sky; c.fillRect(0, 0, bw, bh);
 
-  // sun with glow
-  const sx = bw * 0.72, sy = bh * 0.32;
-  const glow = c.createRadialGradient(sx, sy, 0, sx, sy, bh * 0.6);
-  glow.addColorStop(0, 'rgba(255,250,215,.95)');
-  glow.addColorStop(0.08, 'rgba(255,240,190,.75)');
-  glow.addColorStop(0.3, 'rgba(255,230,170,.18)');
-  glow.addColorStop(1, 'rgba(255,230,170,0)');
-  c.fillStyle = glow; c.fillRect(0, 0, bw, bh);
+  // sun with glow, at a fixed compass bearing
+  const sx = bw * 0.08, sy = bh * 0.32;
+  wrap(off => {
+    const glow = c.createRadialGradient(sx + off, sy, 0, sx + off, sy, bh * 0.6);
+    glow.addColorStop(0, 'rgba(255,250,215,.95)');
+    glow.addColorStop(0.08, 'rgba(255,240,190,.75)');
+    glow.addColorStop(0.3, 'rgba(255,230,170,.18)');
+    glow.addColorStop(1, 'rgba(255,230,170,0)');
+    c.fillStyle = glow; c.fillRect(sx + off - bh * 0.6, 0, bh * 1.2, bh);
+  });
 
   // clouds
-  for (let i = 0; i < 7; i++) {
+  for (let i = 0; i < 24; i++) {
     const cx = R(0, bw), cy = R(bh * 0.08, bh * 0.4), s = R(0.6, 1.4) * bh * 0.06;
+    const puffs = [];
+    for (let k = 0; k < 7; k++) puffs.push([R(-3, 3) * s, R(-0.4, 0.4) * s, s * R(1, 2), s * R(0.6, 1)]);
     c.fillStyle = 'rgba(255,255,255,.55)';
-    for (let k = 0; k < 7; k++) {
-      c.beginPath(); c.ellipse(cx + R(-3, 3) * s, cy + R(-0.4, 0.4) * s, s * R(1, 2), s * R(0.6, 1), 0, 0, Math.PI * 2); c.fill();
-    }
+    wrap(off => puffs.forEach(([dx, dy, rx, ry]) => {
+      c.beginPath(); c.ellipse(cx + dx + off, cy + dy, rx, ry, 0, 0, Math.PI * 2); c.fill();
+    }));
   }
 
-  // mountain ridge layers, far (pale/blue) to near (green)
-  function ridge(baseY, amp, rough, color, snow) {
-    const pts = [];
-    let y = baseY - R(0, amp), step = Math.max(4, bw / 120);
-    let target = baseY - R(0, amp), cnt = 0;
-    for (let x = 0; x <= bw + step; x += step) {
-      if (cnt-- <= 0) { target = baseY - R(0.1, 1) * amp; cnt = Math.floor(R(4, 14)); }
-      y += (target - y) * 0.25 + R(-rough, rough);
-      pts.push([x, y]);
+  // periodic ridge lines (sums of sines that repeat exactly once around)
+  function ridge(baseY, amp, terms, kMin, kMax, color, snow) {
+    const waves = [];
+    for (let i = 0; i < terms; i++) {
+      const k = Math.floor(R(kMin, kMax));
+      waves.push([k, R(0, Math.PI * 2), 1 / Math.sqrt(k)]);
     }
+    const norm = waves.reduce((s, w) => s + w[2], 0);
+    const step = 4, pts = [];
+    for (let x = 0; x <= bw; x += step) {
+      let v = 0;
+      for (const [k, ph, a] of waves) v += Math.sin(k * x / bw * Math.PI * 2 + ph) * a;
+      v = (v / norm) * 0.5 + 0.5;               // 0..1
+      pts.push([x, baseY - amp * Math.pow(clamp(v * 1.4 - 0.2, 0, 1), 1.3)]);
+    }
+    pts.push([bw, pts[0][1]]);
     c.beginPath(); c.moveTo(0, bh);
-    pts.forEach(([x, yy]) => c.lineTo(x, yy));
+    pts.forEach(([x, y]) => c.lineTo(x, y));
     c.lineTo(bw, bh); c.closePath();
     c.fillStyle = color; c.fill();
     if (snow) {
       c.save(); c.clip();
       c.fillStyle = 'rgba(255,255,255,.75)';
       c.beginPath();
-      pts.forEach(([x, yy], i) => i ? c.lineTo(x, yy) : c.moveTo(x, yy));
+      pts.forEach(([x, y], i) => i ? c.lineTo(x, y) : c.moveTo(x, y));
       for (let i = pts.length - 1; i >= 0; i--) {
-        const [x, yy] = pts[i];
-        c.lineTo(x, Math.max(yy + bh * 0.03, baseY - amp * 0.62));
+        const [x, y] = pts[i];
+        c.lineTo(x, Math.max(y + bh * 0.03, baseY - amp * 0.62));
       }
       c.closePath(); c.fill();
       c.restore();
     }
-    return pts;
   }
-  ridge(bh * 0.80, bh * 0.45, bh * 0.012, '#8da8bf', true);
-  ridge(bh * 0.88, bh * 0.30, bh * 0.010, '#7b98a8', false);
-  ridge(bh * 0.95, bh * 0.16, bh * 0.006, '#6f9488', false);
-  ridge(bh * 0.99, bh * 0.08, bh * 0.004, '#5f8a6c', false);
+  ridge(bh * 0.80, bh * 0.45, 9, 5, 60, '#8da8bf', true);
+  ridge(bh * 0.88, bh * 0.30, 9, 8, 80, '#7b98a8', false);
+  ridge(bh * 0.95, bh * 0.16, 10, 12, 120, '#6f9488', false);
+  ridge(bh * 0.99, bh * 0.08, 10, 20, 200, '#5f8a6c', false);
 
-  // haze over the mountains
   const haze = c.createLinearGradient(0, bh * 0.5, 0, bh);
   haze.addColorStop(0, 'rgba(168,196,178,0)');
   haze.addColorStop(1, 'rgba(168,196,178,.55)');
   c.fillStyle = haze; c.fillRect(0, bh * 0.5, bw, bh * 0.5);
 
-  // far tree line silhouette sitting on the horizon
+  // far tree line on the horizon
   c.fillStyle = '#6b8f7a';
   let x = 0;
   while (x < bw) {
     const th = R(0.02, 0.06) * bh, tw = th * R(0.35, 0.55);
-    c.beginPath(); c.moveTo(x, bh); c.lineTo(x + tw / 2, bh - th); c.lineTo(x + tw, bh); c.fill();
+    wrap(off => { c.beginPath(); c.moveTo(x + off, bh); c.lineTo(x + off + tw / 2, bh - th); c.lineTo(x + off + tw, bh); c.fill(); });
     x += tw * R(0.35, 0.8);
   }
   return b;
 }
 
-// ---------------------------------------------------------------------------
-// World state
-// ---------------------------------------------------------------------------
-let camZ = 0, speed = 0, bob = 0, spawnedTo = 0;
-const objects = [];
-let walking = false;
+const GRASS = [70, 107, 50];
+function fogAt(dz) { return clamp((dz - FOG_START) / (FAR - FOG_START), 0, 1) ** 0.8; }
 
-function spawnSlice(z) {
-  // ~ how many objects per metre of depth
-  const count = 5 + Math.floor(rand() * 4);
-  for (let i = 0; i < count; i++) {
-    const type = pickType();
-    const T = TYPES[type];
-    let side = rand() < 0.5 ? -1 : 1;
-    // denser near the path, sparser far out
-    const off = T.minPath + Math.pow(rand(), 1.6) * SPREAD;
-    const oz = z + rand();
-    const scale = rr(0.75, 1.3);
-    objects.push({
-      type, z: oz, x: pathX(oz) + side * off,
-      v: Math.floor(rand() * T.variants),
-      w: T.world[0] * scale, h: T.world[1] * scale,
-    });
+// Ground colour depends only on screen row (distance), so one gradient does it.
+function buildGroundGradient() {
+  const g = ctx.createLinearGradient(0, HORIZON, 0, H);
+  const span = H - HORIZON;
+  for (let i = 0; i <= 24; i++) {
+    const t = i / 24, dy = Math.max(0.5, t * span);
+    const dz = CAM_HEIGHT * FOCAL / dy;
+    g.addColorStop(t, mixRGB(GRASS, FOG_RGB, fogAt(dz)));
+  }
+  return g;
+}
+
+// ---------------------------------------------------------------------------
+// Roads and crossroads
+// ---------------------------------------------------------------------------
+let now = 0;
+const roads = [];
+const extras = [];               // signposts
+let cells = new Map();           // "i,j" -> objects
+let objects = [];                // flat list rebuilt from cells + extras
+
+function makeRoad(ax, az, ang, len) {
+  const r = { ax, az, ang, dx: Math.sin(ang), dz: Math.cos(ang), len, born: now };
+  roads.push(r);
+  for (const [key, arr] of cells) cells.set(key, arr.filter(o => distToRoad(r, o.x, o.z) >= TYPES[o.type].minPath));
+  return r;
+}
+function distToRoad(r, x, z) {
+  const px = x - r.ax, pz = z - r.az;
+  const t = clamp(px * r.dx + pz * r.dz, 0, r.len);
+  return Math.hypot(px - r.dx * t, pz - r.dz * t);
+}
+function nearAnyRoad(x, z, m) {
+  for (const r of roads) if (distToRoad(r, x, z) < m) return true;
+  return false;
+}
+
+const LAYOUTS = [
+  [0.40, ['left', 'forward', 'right']],
+  [0.25, ['left', 'right']],
+  [0.175, ['left', 'forward']],
+  [0.175, ['forward', 'right']],
+];
+function makeJunction(x, z, ang) {
+  let p = rand(), opts = LAYOUTS[0][1];
+  for (const [w, o] of LAYOUTS) { p -= w; if (p <= 0) { opts = o; break; } }
+  const j = { x, z, ang, branches: {} };
+  for (const o of opts) {
+    const a = ang + (o === 'left' ? -Math.PI / 2 : o === 'right' ? Math.PI / 2 : 0);
+    j.branches[o] = makeRoad(x, z, a, BRANCH_STUB);
+  }
+  // signpost on the near right corner
+  const fx = Math.sin(ang), fz = Math.cos(ang), rx = Math.cos(ang), rz = -Math.sin(ang);
+  const off = PATH_HALF + EDGE_W + 0.9;
+  extras.push({ type: 'signpost', x: x + rx * off - fx * off, z: z + rz * off - fz * off, v: Math.floor(rand() * 2), w: 1.3, h: 2.2, born: now });
+  return j;
+}
+
+// ---------------------------------------------------------------------------
+// Forest generation: deterministic per square, kept off every road
+// ---------------------------------------------------------------------------
+function genCell(i, j, prev) {
+  const r = mulberry32((Math.imul(i, 73856093) ^ Math.imul(j, 19349663) ^ 0x5bd1e995) >>> 0);
+  const born = new Map((prev || []).map(o => [o.k, o.born]));
+  const n = 2 + Math.floor(r() * 4);
+  const out = [];
+  for (let k = 0; k < n; k++) {
+    const type = pickType(r), T = TYPES[type];
+    const x = (i + r()) * CELL, z = (j + r()) * CELL;
+    const scale = 0.75 + r() * 0.55, v = Math.floor(r() * T.variants);
+    if (nearAnyRoad(x, z, T.minPath)) continue;
+    out.push({ k, type, x, z, v, w: T.world[0] * scale, h: T.world[1] * scale, born: born.get(k) ?? (prev === null ? -10 : now) });
+  }
+  return out;
+}
+
+let lastMaint = -1;
+function maintainWorld(camX, camZ, force) {
+  if (!force && now - lastMaint < 0.25) return;
+  lastMaint = now;
+  const ci = Math.floor(camX / CELL), cj = Math.floor(camZ / CELL), n = Math.ceil(RADIUS / CELL);
+  const first = cells.size === 0;
+  for (let i = ci - n; i <= ci + n; i++) {
+    for (let j = cj - n; j <= cj + n; j++) {
+      const key = i + ',' + j;
+      if (cells.has(key)) continue;
+      const d = Math.hypot((i + 0.5) * CELL - camX, (j + 0.5) * CELL - camZ);
+      if (d < RADIUS) cells.set(key, genCell(i, j, first ? null : undefined));
+    }
+  }
+  for (const key of cells.keys()) {
+    const [i, j] = key.split(',').map(Number);
+    if (Math.hypot((i + 0.5) * CELL - camX, (j + 0.5) * CELL - camZ) > RADIUS + CELL * 2) cells.delete(key);
+  }
+  // forget roads and signposts that are far behind
+  for (let k = roads.length - 1; k >= 0; k--) {
+    if (roads[k] !== state.road && distToRoad(roads[k], camX, camZ) > FAR + 60) roads.splice(k, 1);
+  }
+  for (let k = extras.length - 1; k >= 0; k--) {
+    if (Math.hypot(extras[k].x - camX, extras[k].z - camZ) > FAR + 60) extras.splice(k, 1);
+  }
+  objects = [];
+  for (const arr of cells.values()) for (const o of arr) objects.push(o);
+  for (const o of extras) objects.push(o);
+}
+
+// After a side road is shortened, regrow forest along the part that vanished.
+function regrowAlong(road, from, to) {
+  for (let t = from; t <= to; t += CELL / 2) {
+    const x = road.ax + road.dx * t, z = road.az + road.dz * t;
+    const ci = Math.floor(x / CELL), cj = Math.floor(z / CELL);
+    for (let i = ci - 1; i <= ci + 1; i++) for (let j = cj - 1; j <= cj + 1; j++) {
+      const key = i + ',' + j;
+      if (cells.has(key)) cells.set(key, genCell(i, j, cells.get(key)));
+    }
   }
 }
 
-function ensureSpawned() {
-  while (spawnedTo < camZ + FAR) { spawnSlice(spawnedTo); spawnedTo += 1; }
+// ---------------------------------------------------------------------------
+// Player state
+// ---------------------------------------------------------------------------
+const state = {
+  road: null, s: 0, junction: null,
+  speed: 0, bob: 0, dist: 0, crossings: 0,
+  view: 0, turnFrom: 0, turnTo: 0, turnT: 1,
+  queued: null, atJunction: false,
+};
+
+function startWorld() {
+  state.road = makeRoad(0, -60, 0, 60 + 80);
+  state.s = 60;
+  state.view = state.road.ang;
+  state.junction = makeJunction(state.road.ax + state.road.dx * state.road.len, state.road.az + state.road.dz * state.road.len, state.road.ang);
+}
+
+function commit(dir) {
+  const j = state.junction, b = j.branches[dir];
+  if (!b) return false;
+  const oldLen = b.len;
+  b.len = rr(65, 110);
+  state.turnFrom = state.view;
+  state.turnTo = b.ang;
+  state.turnT = state.turnFrom === state.turnTo ? 1 : 0;
+  state.road = b;
+  state.s = 0;
+  state.queued = null;
+  state.atJunction = false;
+  state.crossings++;
+  state.junction = makeJunction(b.ax + b.dx * b.len, b.az + b.dz * b.len, b.ang);
+  regrowAlong(b, b.len, oldLen);
+  return true;
+}
+
+function choose(dir) {
+  const j = state.junction;
+  if (!j.branches[dir]) return;
+  const d = state.road.len - state.s;
+  if (state.atJunction) commit(dir);
+  else if (d < APPROACH) state.queued = state.queued === dir ? null : dir;
 }
 
 // ---------------------------------------------------------------------------
 // Input
 // ---------------------------------------------------------------------------
-const btn = document.getElementById('forward');
+const btnF = document.getElementById('forward');
+const btnL = document.getElementById('left');
+const btnR = document.getElementById('right');
 const hint = document.getElementById('hint');
-let pointerHeld = false, keyHeld = false;
-function updateWalking() {
+let pointerHeld = false, keyHeld = false, walking = false, started = false;
+
+function setWalking() {
   walking = pointerHeld || keyHeld;
-  btn.classList.toggle('active', walking);
-  if (walking) hint.style.opacity = 0;
+  btnF.classList.toggle('active', walking);
+  if (walking) started = true;
 }
-btn.addEventListener('pointerdown', e => { e.preventDefault(); btn.setPointerCapture(e.pointerId); pointerHeld = true; updateWalking(); });
+function pressForward() {
+  if (state.atJunction && state.junction.branches.forward) commit('forward');
+}
+btnF.addEventListener('pointerdown', e => {
+  e.preventDefault(); btnF.setPointerCapture(e.pointerId);
+  pointerHeld = true; pressForward(); setWalking();
+});
 ['pointerup', 'pointercancel', 'lostpointercapture'].forEach(ev =>
-  btn.addEventListener(ev, () => { pointerHeld = false; updateWalking(); }));
-btn.addEventListener('contextmenu', e => e.preventDefault());
+  btnF.addEventListener(ev, () => { pointerHeld = false; setWalking(); }));
+btnL.addEventListener('pointerdown', e => { e.preventDefault(); choose('left'); });
+btnR.addEventListener('pointerdown', e => { e.preventDefault(); choose('right'); });
+for (const b of [btnF, btnL, btnR]) {
+  b.addEventListener('contextmenu', e => e.preventDefault());
+  b.addEventListener('keydown', e => { if (e.code === 'Enter' || e.code === 'Space') e.stopPropagation(); });
+}
+btnL.addEventListener('click', e => { if (e.detail === 0) choose('left'); });
+btnR.addEventListener('click', e => { if (e.detail === 0) choose('right'); });
+
 const FWD_KEYS = new Set(['ArrowUp', 'KeyW', 'Space']);
-window.addEventListener('keydown', e => { if (FWD_KEYS.has(e.code)) { e.preventDefault(); keyHeld = true; updateWalking(); } });
-window.addEventListener('keyup', e => { if (FWD_KEYS.has(e.code)) { keyHeld = false; updateWalking(); } });
-window.addEventListener('blur', () => { keyHeld = pointerHeld = false; updateWalking(); });
+window.addEventListener('keydown', e => {
+  if (FWD_KEYS.has(e.code)) {
+    e.preventDefault();
+    if (!e.repeat) pressForward();
+    keyHeld = true; setWalking();
+  } else if (!e.repeat && (e.code === 'ArrowLeft' || e.code === 'KeyA')) { e.preventDefault(); choose('left'); }
+  else if (!e.repeat && (e.code === 'ArrowRight' || e.code === 'KeyD')) { e.preventDefault(); choose('right'); }
+});
+window.addEventListener('keyup', e => { if (FWD_KEYS.has(e.code)) { keyHeld = false; setWalking(); } });
+window.addEventListener('blur', () => { keyHeld = pointerHeld = false; setWalking(); });
+
+function updateUI() {
+  const j = state.junction, d = state.road.len - state.s;
+  const near = d < APPROACH;
+  btnL.classList.toggle('off', !(near && j.branches.left));
+  btnR.classList.toggle('off', !(near && j.branches.right));
+  btnL.classList.toggle('queued', state.queued === 'left');
+  btnR.classList.toggle('queued', state.queued === 'right');
+  btnF.classList.toggle('dim', state.atJunction && !j.branches.forward);
+  let msg = '';
+  if (!started) msg = 'Hold the Forward button (or W / ↑) to walk';
+  else if (state.atJunction) msg = j.branches.forward ? 'Crossroads! Turn left, right or go straight on' : 'The path ends here. Turn left or right';
+  else if (near && state.queued) msg = state.queued === 'forward' ? 'Going straight on' : `Turning ${state.queued} at the crossroads`;
+  else if (near) msg = 'Crossroads ahead. Tap a turn button (or ← / →) to take it';
+  hint.textContent = msg;
+  hint.style.opacity = msg ? 1 : 0;
+}
 
 // ---------------------------------------------------------------------------
 // Falling leaves (screen-space ambience)
@@ -614,48 +854,112 @@ for (let i = 0; i < 22; i++) {
 // ---------------------------------------------------------------------------
 // Rendering
 // ---------------------------------------------------------------------------
-const GRASS_A = [74, 112, 52], GRASS_B = [66, 102, 47];
-const DIRT_A = [128, 98, 64], DIRT_B = [118, 90, 58], EDGE = [88, 84, 46];
+const DIRT_A = [128, 98, 64], DIRT_B = [117, 89, 57], EDGE = [88, 84, 46];
+const CHUNK = 1.5;
+const MIN_DEPTH = 0.25;
 
-function fogAt(dz) { return clamp((dz - FOG_START) / (FAR - FOG_START), 0, 1) ** 0.8; }
+// Camera basis
+let cx = 0, cz = 0, fx = 0, fz = 1, rxv = 1, rzv = 0, camH = CAM_HEIGHT;
+function toCam(x, z) {
+  const px = x - cx, pz = z - cz;
+  return [px * rxv + pz * rzv, px * fx + pz * fz];   // [lateral, depth]
+}
 
+function clipNear(poly) {
+  const out = [];
+  for (let i = 0; i < poly.length; i++) {
+    const a = poly[i], b = poly[(i + 1) % poly.length];
+    const ain = a[1] >= MIN_DEPTH, bin = b[1] >= MIN_DEPTH;
+    if (ain) out.push(a);
+    if (ain !== bin) {
+      const t = (MIN_DEPTH - a[1]) / (b[1] - a[1]);
+      out.push([a[0] + (b[0] - a[0]) * t, MIN_DEPTH]);
+    }
+  }
+  return out;
+}
+
+function drawRoads() {
+  for (const pass of [0, 1]) {
+    for (const r of roads) {
+      const fadeIn = clamp((now - r.born) / 1.2, 0, 1);
+      if (fadeIn <= 0) continue;
+      // only the part of the road within view distance
+      const tc = (cx - r.ax) * r.dx + (cz - r.az) * r.dz;
+      const t0 = Math.max(0, Math.floor((tc - FAR) / CHUNK) * CHUNK), t1 = Math.min(r.len, tc + FAR);
+      const lx = Math.cos(r.ang), lz = -Math.sin(r.ang);   // road's right vector
+      for (let t = t0; t < t1; t += CHUNK) {
+        const ta = t, tb = Math.min(t + CHUNK, r.len);
+        const wa = (pass ? PATH_HALF : PATH_HALF + EDGE_W) * (1 + 0.08 * Math.sin(ta * 0.7));
+        const wb = (pass ? PATH_HALF : PATH_HALF + EDGE_W) * (1 + 0.08 * Math.sin(tb * 0.7));
+        const ax = r.ax + r.dx * ta, az = r.az + r.dz * ta;
+        const bx = r.ax + r.dx * tb, bz = r.az + r.dz * tb;
+        let poly = [
+          toCam(ax - lx * wa, az - lz * wa), toCam(ax + lx * wa, az + lz * wa),
+          toCam(bx + lx * wb, bz + lz * wb), toCam(bx - lx * wb, bz - lz * wb),
+        ];
+        if (poly.every(p => p[1] < MIN_DEPTH)) continue;
+        const mid = toCam((ax + bx) / 2, (az + bz) / 2)[1];
+        if (mid > FAR + 5) continue;
+        poly = clipNear(poly);
+        if (poly.length < 3) continue;
+        let minX = Infinity, maxX = -Infinity;
+        const pts = poly.map(([l, d]) => { const s = FOCAL / d; const X = W / 2 + l * s; minX = Math.min(minX, X); maxX = Math.max(maxX, X); return [X, HORIZON + camH * s]; });
+        if (maxX < 0 || minX > W) continue;
+        const f = fogAt(Math.max(mid, 0));
+        const base = pass ? ((Math.floor(ta / CHUNK) & 1) ? DIRT_A : DIRT_B) : EDGE;
+        ctx.fillStyle = mixRGB(base, FOG_RGB, f);
+        ctx.globalAlpha = fadeIn;
+        ctx.beginPath();
+        pts.forEach(([X, Y], i) => i ? ctx.lineTo(X, Y) : ctx.moveTo(X, Y));
+        ctx.closePath();
+        ctx.fill();
+        if (!pass) { ctx.strokeStyle = ctx.fillStyle; ctx.lineWidth = 1; ctx.stroke(); }
+      }
+    }
+  }
+  ctx.globalAlpha = 1;
+}
+
+const visible = [];
+const SMALL = new Set(['grass', 'flowers', 'mushroom', 'fern']);
 function render(dt, t) {
-  const camX = pathX(camZ);
-  const walkAmt = speed / WALK_SPEED;
-  const bobY = Math.sin(bob) * 0.045 * walkAmt;
-  const camH = CAM_HEIGHT + bobY;
-  // slight look toward where the path goes, for a sense of turning
-  const lookAhead = (pathX(camZ + 12) - camX) / 12;
-  const shiftX = -lookAhead * FOCAL * 0.5;
-  const horizon = HORIZON;
+  const walkAmt = state.speed / WALK_SPEED;
 
-  // backdrop (distant landscape slides a little with the path's turns)
-  ctx.drawImage(backdrop, -W * 0.1 + shiftX * 0.3, 0);
+  // distant landscape: one pixel per FOCAL-th of a radian
+  const bw = backdrop.width;
+  let o = (W / 2 - state.view * FOCAL) % bw; if (o < 0) o += bw;
+  ctx.drawImage(backdrop, o - bw, 0);
+  ctx.drawImage(backdrop, o, 0);
 
-  ctx.save();
-  ctx.translate(shiftX, 0);
-  drawGroundShifted(camX, horizon, camH, shiftX);
+  ctx.fillStyle = groundGrad;
+  ctx.fillRect(0, HORIZON, W, H - HORIZON);
+
+  drawRoads();
 
   // sprites, far to near
-  objects.sort((a, b) => b.z - a.z);
-  for (const o of objects) {
-    const dz = o.z - camZ;
-    if (dz < NEAR || dz > FAR) continue;
-    const scale = FOCAL / dz;
-    const sw = o.w * scale, sh = o.h * scale;
-    const sx = W / 2 + (o.x - camX) * scale - sw / 2;
-    const sy = horizon + camH * scale - sh;
-    if (sx + sw + shiftX < 0 || sx + shiftX > W || sh < 1.5) continue;
-    const T = TYPES[o.type];
-    const im = T.images[o.v];
-    // fade in at far range so objects don't pop
-    const fadeIn = clamp((FAR - dz) / 18, 0, 1);
-    // gentle fade out of things that are right in your face
-    const near = clamp((dz - NEAR) / 1.2, 0, 1);
-    const alpha = fadeIn * near;
+  visible.length = 0;
+  for (const ob of objects) {
+    const [lat, dep] = toCam(ob.x, ob.z);
+    if (dep < NEAR || dep > FAR) continue;
+    const scale = FOCAL / dep;
+    const sw = ob.w * scale;
+    const sx = W / 2 + lat * scale - sw / 2;
+    if (sx + sw < 0 || sx > W) continue;
+    if (ob.h * scale < 2.5 || (SMALL.has(ob.type) && dep > 70)) continue;
+    ob._d = dep; ob._x = sx; ob._s = scale;
+    visible.push(ob);
+  }
+  visible.sort((a, b) => b._d - a._d);
+  for (const ob of visible) {
+    const dep = ob._d, scale = ob._s, sx = ob._x;
+    const sw = ob.w * scale, sh = ob.h * scale;
+    const sy = HORIZON + camH * scale - sh;
+    const im = TYPES[ob.type].images[ob.v];
+    const alpha = clamp((FAR - dep) / 18, 0, 1) * clamp((dep - NEAR) / 1.2, 0, 1) * clamp((now - ob.born) / 0.8, 0, 1);
     if (alpha <= 0) continue;
-    if (BIG.has(o.type) && dz < 60) {
-      ctx.globalAlpha = 0.16 * alpha * (1 - dz / 60);
+    if (BIG.has(ob.type) && dep < 60) {
+      ctx.globalAlpha = 0.16 * alpha * (1 - dep / 60);
       ctx.fillStyle = '#10200c';
       ctx.beginPath();
       ctx.ellipse(sx + sw / 2, sy + sh, sw * 0.32, Math.max(1, sw * 0.06), 0, 0, Math.PI * 2);
@@ -663,27 +967,32 @@ function render(dt, t) {
     }
     ctx.globalAlpha = alpha;
     ctx.drawImage(im.img, sx, sy, sw, sh);
-    const f = fogAt(dz);
+    const f = fogAt(dep);
     if (f > 0.01) {
       ctx.globalAlpha = alpha * f;
       ctx.drawImage(im.fog, sx, sy, sw, sh);
     }
   }
   ctx.globalAlpha = 1;
-  ctx.restore();
 
-  // sun rays
-  const rays = ctx.createLinearGradient(W * 0.75, 0, W * 0.35, H);
-  rays.addColorStop(0, 'rgba(255,245,200,.18)');
-  rays.addColorStop(0.5, 'rgba(255,245,200,.04)');
-  rays.addColorStop(1, 'rgba(255,245,200,0)');
-  ctx.fillStyle = rays; ctx.fillRect(0, 0, W, H);
+  // sun rays from wherever the sun is on screen
+  const sunScreen = (((0.08 * bw + o) % bw) + bw) % bw;
+  const sunX = sunScreen > bw / 2 ? sunScreen - bw : sunScreen;
+  const sunVis = clamp(1 - Math.abs(sunX - W / 2) / (W * 1.2), 0, 1);
+  if (sunVis > 0) {
+    const rays = ctx.createLinearGradient(sunX, 0, W / 2, H);
+    rays.addColorStop(0, `rgba(255,245,200,${0.2 * sunVis})`);
+    rays.addColorStop(0.5, `rgba(255,245,200,${0.05 * sunVis})`);
+    rays.addColorStop(1, 'rgba(255,245,200,0)');
+    ctx.fillStyle = rays; ctx.fillRect(0, 0, W, H);
+  }
 
   // falling leaves
   for (const l of leaves) {
     l.y += dt * (0.03 + walkAmt * 0.05) * l.s;
-    l.x += dt * (Math.sin(t * 0.8 + l.p) * 0.02 + (l.x - 0.5) * walkAmt * 0.25);
-    if (l.y > 1.05 || l.x < -0.05 || l.x > 1.05) { l.y = -0.05; l.x = Math.random(); }
+    l.x += dt * (Math.sin(t * 0.8 + l.p) * 0.02 + (l.x - 0.5) * walkAmt * 0.25) - state.dView * FOCAL / W;
+    if (l.y > 1.05) { l.y = -0.05; l.x = Math.random(); }
+    if (l.x < -0.05) l.x += 1.1; else if (l.x > 1.05) l.x -= 1.1;
     const s = 5 * DPR * l.s;
     ctx.save();
     ctx.translate(l.x * W, l.y * H);
@@ -700,63 +1009,74 @@ function render(dt, t) {
   ctx.fillStyle = vg; ctx.fillRect(0, 0, W, H);
 }
 
-// Ground drawn wide enough to cover the horizontal look-shift.
-function drawGroundShifted(camX, horizon, camH, shiftX) {
-  const step = Math.max(2, Math.round(DPR * 2));
-  const x0 = -shiftX - 2, wFull = W + 4;
-  for (let y = horizon; y < H; y += step) {
-    const dy = y - horizon + step * 0.5;
-    const dz = camH * FOCAL / dy;
-    const wz = camZ + dz;
-    const f = fogAt(dz);
-    const grass = (Math.floor(wz / 2.5) & 1) ? GRASS_A : GRASS_B;
-    ctx.fillStyle = mixRGB(grass, FOG_RGB, f);
-    ctx.fillRect(x0, y, wFull, step);
-    const scale = FOCAL / dz;
-    const px = W / 2 + (pathX(wz) - camX) * scale;
-    const half = PATH_HALF * scale * (1 + 0.08 * Math.sin(wz * 0.7));
-    const edge = 0.35 * scale;
-    ctx.fillStyle = mixRGB(EDGE, FOG_RGB, f);
-    ctx.fillRect(px - half - edge, y, (half + edge) * 2, step);
-    ctx.fillStyle = mixRGB((Math.floor(wz / 1.2) & 1) ? DIRT_A : DIRT_B, FOG_RGB, f);
-    ctx.fillRect(px - half, y, half * 2, step);
-  }
-}
-
 // ---------------------------------------------------------------------------
 // Main loop
 // ---------------------------------------------------------------------------
 const distEl = document.getElementById('dist');
+const xingEl = document.getElementById('xings');
 let last = performance.now();
+state.dView = 0;
 
-function frame(now) {
-  const dt = Math.min(0.05, (now - last) / 1000);
-  last = now;
+function step(dt) {
+  // once a turn is chosen you keep walking to the crossroads on your own
+  const go = walking || state.queued;
+  const target = go ? WALK_SPEED : 0;
+  state.speed += (target - state.speed) * Math.min(1, dt * (go ? 2.4 : 4));
+  const d = state.road.len - state.s;
+  // brake for the crossroads unless a turn is already chosen
+  const exitSpeed = state.queued ? TURN_SPEED : 0;
+  const cap = Math.sqrt(exitSpeed * exitSpeed + 2 * DECEL * Math.max(0, d));
+  if (state.speed > cap) state.speed = cap;
+  if (state.speed < 0.01) state.speed = 0;
 
-  const target = walking ? WALK_SPEED : 0;
-  speed += (target - speed) * Math.min(1, dt * (walking ? 2.2 : 4));
-  if (speed < 0.01) speed = 0;
-  camZ += speed * dt;
-  bob += speed * dt * 1.9;
+  const move = state.speed * dt;
+  state.s += move;
+  state.dist += move;
+  state.bob += move * 1.6;
+  if (state.s >= state.road.len) {
+    const over = state.s - state.road.len;
+    if (state.queued) { commit(state.queued); state.s = over; }
+    else { state.s = state.road.len; state.speed = 0; state.atJunction = true; }
+  }
 
-  ensureSpawned();
-  // drop objects behind the camera
-  let keep = 0;
-  for (const o of objects) if (o.z - camZ >= NEAR - 0.1) objects[keep++] = o;
-  objects.length = keep;
+  // view direction: ease towards the road when turning
+  const prev = state.view;
+  if (state.turnT < 1) {
+    state.turnT = Math.min(1, state.turnT + dt / TURN_TIME);
+    const e = state.turnT * state.turnT * (3 - 2 * state.turnT);
+    state.view = lerp(state.turnFrom, state.turnTo, e);
+  } else state.view = state.road.ang;
+  state.dView = state.view - prev;
+}
 
-  render(dt, now / 1000);
-  distEl.textContent = Math.floor(camZ);
+function frame(nowMs) {
+  const dt = Math.min(0.05, (nowMs - last) / 1000);
+  last = nowMs;
+  now += dt;
+  step(dt);
+
+  cx = state.road.ax + state.road.dx * state.s;
+  cz = state.road.az + state.road.dz * state.s;
+  fx = Math.sin(state.view); fz = Math.cos(state.view);
+  rxv = Math.cos(state.view); rzv = -Math.sin(state.view);
+  camH = CAM_HEIGHT + Math.sin(state.bob) * 0.05 * (state.speed / WALK_SPEED);
+
+  maintainWorld(cx, cz, false);
+  render(dt, nowMs / 1000);
+  updateUI();
+  distEl.textContent = Math.floor(state.dist);
+  xingEl.textContent = state.crossings;
   requestAnimationFrame(frame);
 }
 
 window.addEventListener('resize', resize);
 resize();
-ensureSpawned();
+startWorld();
+maintainWorld(state.road.ax + state.road.dx * state.s, state.road.az + state.road.dz * state.s, true);
 requestAnimationFrame(frame);
 
-// expose a tiny hook for automated testing
-window.__forest = { get z() { return camZ; }, get count() { return objects.length; } };
+// tiny hook for automated testing
+window.__forest = { state, get count() { return objects.length; } };
 })();
 </script>
 </body>
